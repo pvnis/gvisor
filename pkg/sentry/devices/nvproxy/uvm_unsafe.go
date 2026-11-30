@@ -48,8 +48,14 @@ func uvmIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](ui *uvmIoctlStat
 // It originates the V2 ioctl (number 83, 56-byte struct) rather than the original
 // UVM_SET_GMEM_LIMIT (82, 48-byte), because this Sentry needs SwappedBytes, which
 // only V2 reports. The two are distinct ioctl numbers precisely so this pairing is
-// unambiguous: a Sentry built against the 48-byte struct issues 82 and a kernel
-// built against the 56-byte one issues neither struct to the other's buffer.
+// unambiguous. On a kernel that predates #83 the V2 call is unroutable (ENOTTY/
+// EINVAL); it then falls back to #82, keeping the cap enforced with swapped
+// reported as 0, so a new runsc on an old module degrades gracefully instead of
+// losing gmem entirely.
+//
+// Both #82 and #83 must be permitted by the Sentry seccomp filter
+// (seccomp_filters.go): this runs in the Sentry via RawSyscall, not as a forwarded
+// guest ioctl, so a missing rule is RET_KILL_PROCESS, not an errno.
 //
 // Unlike uvmIoctlInvoke this is nvproxy originating a call rather than forwarding
 // the application's, so there is no uvmIoctlState. It is best-effort: a kernel
@@ -59,6 +65,27 @@ func setGmemLimit(hostFD int32, group, limit, floor uint64) (nvgpu.UVM_SET_GMEM_
 	params := nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS{Group: group, Limit: limit, Floor: floor}
 	_, _, errno := unix.RawSyscall(unix.SYS_IOCTL, uintptr(hostFD), uintptr(nvgpu.UVM_SET_GMEM_LIMIT_V2), uintptr(unsafe.Pointer(&params)))
 	runtime.KeepAlive(&params)
+	if errno == unix.ENOTTY || errno == unix.EINVAL {
+		// The kernel predates ioctl #83 (the group->swapped counter), so the V2
+		// number is unroutable. Fall back to the original #82 (48-byte) so gmem
+		// still activates and the residency cap is enforced; swapped is unknown and
+		// reported 0. A new runsc on an old module thus degrades to "gmem on,
+		// swapped unknown" rather than gmem off entirely.
+		v1 := nvgpu.UVM_SET_GMEM_LIMIT_PARAMS{Group: group, Limit: limit, Floor: floor}
+		_, _, errno = unix.RawSyscall(unix.SYS_IOCTL, uintptr(hostFD), uintptr(nvgpu.UVM_SET_GMEM_LIMIT), uintptr(unsafe.Pointer(&v1)))
+		runtime.KeepAlive(&v1)
+		if errno != 0 {
+			return params, errno
+		}
+		if v1.RMStatus != nvgpu.NV_OK {
+			return params, fmt.Errorf("UVM_SET_GMEM_LIMIT (#82 fallback) returned status %#x", v1.RMStatus)
+		}
+		params.ResidentBytes = v1.ResidentBytes
+		params.EvictedBytes = v1.EvictedBytes
+		params.SwappedBytes = 0 // not reported by #82
+		params.RMStatus = v1.RMStatus
+		return params, nil
+	}
 	if errno != 0 {
 		return params, errno
 	}
