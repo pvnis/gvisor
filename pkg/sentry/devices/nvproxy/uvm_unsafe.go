@@ -38,20 +38,26 @@ func uvmIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](ui *uvmIoctlStat
 	return n, nil
 }
 
-// setGmemLimit originates the kernel's gmem control ioctl (UVM_SET_GMEM_LIMIT)
+// setGmemLimit originates the kernel's gmem control ioctl (UVM_SET_GMEM_LIMIT_V2)
 // on a host UVM fd: it enrolls that fd's va_space into the given group and sets
 // the group's (or, with group 0, the va_space's) device-resident managed-memory
 // cap. A limit of 0 is uncapped (still grouped). It returns the params the
-// kernel filled in (ResidentBytes/EvictedBytes) so the caller can read current
-// usage back.
+// kernel filled in (ResidentBytes/EvictedBytes/SwappedBytes) so the caller can
+// read current usage back.
+//
+// It originates the V2 ioctl (number 83, 56-byte struct) rather than the original
+// UVM_SET_GMEM_LIMIT (82, 48-byte), because this Sentry needs SwappedBytes, which
+// only V2 reports. The two are distinct ioctl numbers precisely so this pairing is
+// unambiguous: a Sentry built against the 48-byte struct issues 82 and a kernel
+// built against the 56-byte one issues neither struct to the other's buffer.
 //
 // Unlike uvmIoctlInvoke this is nvproxy originating a call rather than forwarding
 // the application's, so there is no uvmIoctlState. It is best-effort: a kernel
 // without gmem support fails the ioctl, and the error is returned for the caller
 // to log and ignore.
-func setGmemLimit(hostFD int32, group, limit, floor uint64) (nvgpu.UVM_SET_GMEM_LIMIT_PARAMS, error) {
-	params := nvgpu.UVM_SET_GMEM_LIMIT_PARAMS{Group: group, Limit: limit, Floor: floor}
-	_, _, errno := unix.RawSyscall(unix.SYS_IOCTL, uintptr(hostFD), uintptr(nvgpu.UVM_SET_GMEM_LIMIT), uintptr(unsafe.Pointer(&params)))
+func setGmemLimit(hostFD int32, group, limit, floor uint64) (nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS, error) {
+	params := nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS{Group: group, Limit: limit, Floor: floor}
+	_, _, errno := unix.RawSyscall(unix.SYS_IOCTL, uintptr(hostFD), uintptr(nvgpu.UVM_SET_GMEM_LIMIT_V2), uintptr(unsafe.Pointer(&params)))
 	runtime.KeepAlive(&params)
 	if errno != 0 {
 		return params, errno
@@ -62,7 +68,7 @@ func setGmemLimit(hostFD int32, group, limit, floor uint64) (nvgpu.UVM_SET_GMEM_
 	// NV_OK status as failure, so the caller does not mark gmem active (and enable
 	// managed overcommit) on a cap that was never actually applied.
 	if params.RMStatus != nvgpu.NV_OK {
-		return params, fmt.Errorf("UVM_SET_GMEM_LIMIT returned status %#x", params.RMStatus)
+		return params, fmt.Errorf("UVM_SET_GMEM_LIMIT_V2 returned status %#x", params.RMStatus)
 	}
 	return params, nil
 }
