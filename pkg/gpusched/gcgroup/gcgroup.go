@@ -147,6 +147,14 @@ type Directive struct {
 type Controller struct {
 	mem *memsched.Manager
 	g   map[string]*Group
+
+	// swapInSlack is how far the device must be below the pressure threshold
+	// before a running sandbox with swapped pages is told to swap them back in.
+	// Without it, a sandbox squeezed under pressure is released the next quiet
+	// period, refills the device, and pushes its neighbours' pages out through the
+	// driver's own eviction until the next squeeze. Zero (the default) releases it
+	// whenever it is not being evicted that period, which the unit tests rely on.
+	swapInSlack uint64
 }
 
 // New returns a Controller for a GPU with physical bytes of memory.
@@ -162,6 +170,28 @@ func New(physical uint64) *Controller {
 // fires as tenants approach usable; it is GPU/driver-dependent, so the broker takes
 // --device-headroom-per-container to tune it per deployment.
 const DefaultDeviceHeadroomPerContainer = 320 << 20 // 320 MiB
+
+// Production convergence tuning, set by the server for real hardware (all default
+// to zero in the controller so the unit tests see exact thresholds):
+//
+//   - DefaultConvergenceBand: how far above its fair share a sandbox must be
+//     before device pressure takes from it toward that share (memsched).
+//   - DefaultCapTrimTolerance: overshoot above a sandbox's own managed cap left
+//     alone, since kernel gmem already enforces the cap (memsched step 1).
+//   - DefaultSwapInSlack: headroom below the pressure threshold required before a
+//     squeezed sandbox is released (see Controller.swapInSlack).
+const (
+	DefaultConvergenceBand  = 64 << 20  // 64 MiB
+	DefaultCapTrimTolerance = 64 << 20  // 64 MiB
+	DefaultSwapInSlack      = 256 << 20 // 256 MiB
+)
+
+// SetConvergence configures the fair-share convergence band, the step-1 cap-trim
+// tolerance and the swap-in slack. The server sets the Default* values.
+func (c *Controller) SetConvergence(band, capTrimTolerance, swapInSlack uint64) {
+	c.mem.SetConvergence(band, capTrimTolerance)
+	c.swapInSlack = swapInSlack
+}
 
 // SetDeviceHeadroomPerContainer configures the per-container device headroom used
 // when deciding device pressure. The server sets it for real hardware; it defaults
@@ -254,6 +284,9 @@ func (c *Controller) Plan() []Directive {
 		}
 	}
 
+	// Room left below the pressure threshold, for holding back swap-in.
+	slack := c.mem.Slack()
+
 	// 3. Classify each sandbox and couple its compute to its memory.
 	out := make([]Directive, 0, len(c.g))
 	for _, g := range c.sortedGroups() {
@@ -291,8 +324,12 @@ func (c *Controller) Plan() []Directive {
 		} else {
 			d.Compute = ComputeActive
 			d.Weight = g.Weight
-			if g.ManagedSwapped > 0 {
-				d.SwapIn = true // opportunistically restore while it runs
+			// Opportunistically restore swapped pages while it runs, but not while
+			// it is being squeezed, and not until the device has room for them
+			// (swapInSlack): released into pressure, it would refill the device and
+			// push its neighbours out through the driver's own eviction.
+			if g.ManagedSwapped > 0 && (c.swapInSlack == 0 || (evict[g.ID] == 0 && slack >= c.swapInSlack)) {
+				d.SwapIn = true
 			}
 		}
 		out = append(out, d)
