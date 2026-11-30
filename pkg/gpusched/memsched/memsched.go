@@ -36,7 +36,9 @@
 //
 //  1. a container over its managed cap -> back to cap, regardless of tier;
 //  2. device-wide pressure -> above the protected floor, lowest tier first;
-//  3. within a tier, furthest above weighted fair share first;
+//  3. within a tier, toward weighted fair share: from containers above their share
+//     (beyond a convergence band), furthest first, never below the share; then
+//     in proportion to what each holds above its floor;
 //  4. at/below the floor -> evicted last, best-effort.
 //
 // It is the Go analog of the tested Python reference
@@ -47,6 +49,7 @@ package memsched
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 )
@@ -106,6 +109,18 @@ type Manager struct {
 	// the algorithm tests are unaffected); the production path sets it via
 	// SetHeadroomPerContainer. Tunable.
 	headroomPerContainer uint64
+
+	// convergenceBand is how far above its weighted fair share a container must be
+	// before device-pressure eviction (step 2) takes from it toward that share. It
+	// keeps report jitter around the share from flipping the victim each period.
+	// Zero by default; the production path sets it via SetConvergence.
+	convergenceBand uint64
+
+	// capTrimTolerance is how far over its own managed cap a container may be
+	// reported before step 1 trims it back to the cap. With kernel gmem the cap is
+	// already enforced by the kernel, and the transient overshoot it allows would
+	// otherwise draw a small step-1 trim nearly every period. Zero by default.
+	capTrimTolerance uint64
 }
 
 // New returns a Manager for a GPU with physical bytes of memory.
@@ -120,6 +135,42 @@ func (m *Manager) SetHeadroomPerContainer(bytes uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.headroomPerContainer = bytes
+}
+
+// SetConvergence sets the fair-share convergence band and the step-1 cap-trim
+// tolerance (see the fields). The production path configures both; they default to
+// zero, which the algorithm tests rely on.
+func (m *Manager) SetConvergence(band, capTrimTolerance uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.convergenceBand = band
+	m.capTrimTolerance = capTrimTolerance
+}
+
+// Slack returns how far the reported device residency is below Plan's pressure
+// threshold (physical minus the per-container headroom), or zero if it is at or
+// above it. A caller uses it to hold back swap-in until there is room for it, so
+// a container squeezed under pressure is not released straight back into it.
+func (m *Manager) Slack() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, r := m.thresholdLocked(), m.deviceResidentLocked()
+	if r >= t {
+		return 0
+	}
+	return t - r
+}
+
+// thresholdLocked is the device-pressure threshold: physical minus the
+// per-container headroom for every admitted container.
+//
+// Preconditions: m.mu must be locked.
+func (m *Manager) thresholdLocked() uint64 {
+	h := uint64(len(m.c)) * m.headroomPerContainer
+	if h >= m.physical {
+		return 0
+	}
+	return m.physical - h
 }
 
 // Admit adds c to the GPU if the sum of all pinned caps plus protected managed
@@ -210,10 +261,7 @@ func (m *Manager) Plan() []Evict {
 	// headroomPerContainer), so device-pressure eviction (steps 2-4) can fire as the
 	// honest reports approach usable rather than only when they exceed physical
 	// exactly. Admit still uses full physical for the hard-cap invariant.
-	physical := float64(m.physical) - float64(len(m.c))*float64(m.headroomPerContainer)
-	if physical < 0 {
-		physical = 0
-	}
+	physical := float64(m.thresholdLocked())
 
 	var plan []Evict
 	evict := func(c *Container, bytes uint64, step int) {
@@ -230,9 +278,9 @@ func (m *Manager) Plan() []Evict {
 
 	// Step 1: a container over its managed cap is trimmed back to it, regardless
 	// of tier and of whether the GPU as a whole is under pressure. A zero cap
-	// means no cap.
+	// means no cap. Overshoot within capTrimTolerance is left alone.
 	for _, c := range m.names() {
-		if c.ManagedCap != 0 && res[c.Name] > c.ManagedCap {
+		if c.ManagedCap != 0 && res[c.Name] > c.ManagedCap+m.capTrimTolerance {
 			evict(c, res[c.Name]-c.ManagedCap, 1)
 		}
 	}
@@ -244,47 +292,123 @@ func (m *Manager) Plan() []Evict {
 	if pool < 0 {
 		pool = 0
 	}
-	relieve := func(belowFloor bool, step int) {
+	share := func(c *Container) float64 {
+		return math.Max(fairShare(c, weightTotal, pool), float64(c.ManagedFloor))
+	}
+
+	// Step 2, tier by tier from the lowest, so a lower tier still gives everything
+	// above its floors before a higher tier gives anything (step 3's ordering).
+	// Within a tier:
+	//
+	//  (a) take only from containers more than convergenceBand above their weighted
+	//      fair share, and only down to that share, furthest above first. Never
+	//      pushing a container below its share while another is above its own is
+	//      what lets the split converge: greedily taking the whole shortfall from
+	//      whoever is highest pushes it below its neighbour, which is then highest
+	//      next period, and the victim alternates every period.
+	//  (b) if that is not enough, take the rest from the tier's containers in
+	//      proportion to what each holds above its floor, rather than all from
+	//      one, for the same reason.
+	for _, tier := range m.tiers() {
+		if device <= physical {
+			break
+		}
+		members := m.inTier(tier)
 		for device > physical {
-			var cands []*Container
-			for _, c := range m.names() {
-				lower := float64(c.ManagedFloor)
-				if belowFloor {
-					lower = 0
-				}
-				if float64(res[c.Name]) > lower {
-					cands = append(cands, c)
+			var best *Container
+			var bestOver float64
+			for _, c := range members {
+				over := float64(res[c.Name]) - share(c)
+				if over > float64(m.convergenceBand) && over > bestOver {
+					best, bestOver = c, over
 				}
 			}
-			if len(cands) == 0 {
-				return
+			if best == nil {
+				break
 			}
-			// Lowest tier first; within a tier, furthest above weighted fair
-			// share first.
-			sort.SliceStable(cands, func(i, j int) bool {
-				a, b := cands[i], cands[j]
-				if a.Tier != b.Tier {
-					return a.Tier < b.Tier
-				}
-				da := float64(res[a.Name]) - fairShare(a, weightTotal, pool)
-				db := float64(res[b.Name]) - fairShare(b, weightTotal, pool)
-				return da > db
-			})
-			c := cands[0]
-			lower := float64(c.ManagedFloor)
-			if belowFloor {
-				lower = 0
+			amt := uint64(math.Min(device-physical, bestOver))
+			if amt == 0 {
+				break // under a byte left to give: let (b) take the remainder
 			}
-			need := uint64(device - physical)
-			avail := res[c.Name] - uint64(lower)
-			evict(c, minU64(need, avail), step)
+			evict(best, amt, 2)
+		}
+		if device > physical {
+			m.evictProportionally(members, res, &device, physical, evict)
 		}
 	}
-	relieve(false, 2)
-	if device > physical {
-		relieve(true, 4)
+
+	// Step 4: below the protected floors, best-effort and last.
+	for device > physical {
+		var cands []*Container
+		for _, c := range m.names() {
+			if res[c.Name] > 0 {
+				cands = append(cands, c)
+			}
+		}
+		if len(cands) == 0 {
+			break
+		}
+		sort.SliceStable(cands, func(i, j int) bool {
+			a, b := cands[i], cands[j]
+			if a.Tier != b.Tier {
+				return a.Tier < b.Tier
+			}
+			return float64(res[a.Name])-fairShare(a, weightTotal, pool) > float64(res[b.Name])-fairShare(b, weightTotal, pool)
+		})
+		evict(cands[0], minU64(uint64(device-physical), res[cands[0].Name]), 4)
 	}
 	return plan
+}
+
+// evictProportionally takes device-physical bytes (or as much as there is) from
+// members, each in proportion to its managed residency above its floor, as step 2.
+//
+// Preconditions: m.mu must be locked.
+func (m *Manager) evictProportionally(members []*Container, res map[string]uint64, device *float64, physical float64, evict func(*Container, uint64, int)) {
+	var above float64
+	for _, c := range members {
+		if r, f := res[c.Name], c.ManagedFloor; r > f {
+			above += float64(r - f)
+		}
+	}
+	if above == 0 {
+		return
+	}
+	need := math.Min(*device-physical, above)
+	for _, c := range members {
+		if r, f := res[c.Name], c.ManagedFloor; r > f {
+			evict(c, uint64(math.Ceil(need*float64(r-f)/above)), 2)
+		}
+	}
+}
+
+// tiers returns the tiers present, lowest first.
+//
+// Preconditions: m.mu must be locked.
+func (m *Manager) tiers() []Tier {
+	seen := map[Tier]bool{}
+	var out []Tier
+	for _, c := range m.c {
+		if !seen[c.Tier] {
+			seen[c.Tier] = true
+			out = append(out, c.Tier)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// inTier returns the containers of one tier, in name order.
+//
+// Preconditions: m.mu must be locked.
+func (m *Manager) inTier(t Tier) []*Container {
+	var out []*Container
+	for _, c := range m.names() {
+		if c.Tier == t {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // names returns the containers in a deterministic order, so that Plan and its

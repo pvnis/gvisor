@@ -390,6 +390,9 @@ func (s *Server) registerLocked(sc *serverConn, devices []DeviceID) {
 				// Reserve per-container device headroom so pressure fires on honest
 				// reports (contexts consume device memory the sandbox does not report).
 				ctrl.SetDeviceHeadroomPerContainer(s.deviceHeadroomPerContainer)
+				// Converge to a stable fair split instead of alternating the victim,
+				// and do not release a squeezed sandbox straight back into pressure.
+				ctrl.SetConvergence(gcgroup.DefaultConvergenceBand, gcgroup.DefaultCapTrimTolerance, gcgroup.DefaultSwapInSlack)
 				s.controllers[d] = ctrl
 			}
 			if err := ctrl.Admit(&gcgroup.Group{
