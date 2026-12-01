@@ -45,13 +45,16 @@ func uvmIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](ui *uvmIoctlStat
 // kernel filled in (ResidentBytes/EvictedBytes/SwappedBytes) so the caller can
 // read current usage back.
 //
-// It originates the V2 ioctl (number 83, 56-byte struct) rather than the original
-// UVM_SET_GMEM_LIMIT (82, 48-byte), because this Sentry needs SwappedBytes, which
-// only V2 reports. The two are distinct ioctl numbers precisely so this pairing is
-// unambiguous. On a kernel that predates #83 the V2 call is unroutable (ENOTTY/
-// EINVAL); it then falls back to #82, keeping the cap enforced with swapped
-// reported as 0, so a new runsc on an old module degrades gracefully instead of
-// losing gmem entirely.
+// When tryV2 is set it issues the V2 ioctl (number 83, 56-byte struct), which adds
+// the live SwappedBytes read-back. On a kernel that does not route #83 the call
+// returns some errno -- ENOSYS when its UVM ioctl switch has no #83 case and
+// builtin tests are off (it falls through to uvm_test_ioctl), ENOTTY/EINVAL
+// elsewhere -- so ANY non-zero errno from #83 is taken as "unsupported" and it
+// falls back to #82 (48-byte), keeping the cap enforced with swapped reported 0.
+// It then returns usedV2 == false; the caller remembers that and passes tryV2 ==
+// false thereafter, so the unroutable #83 (whose kernel log line is not rate-
+// limited) is not re-issued every refresh. A new runsc on an old module thus
+// degrades to "gmem on, swapped unknown" instead of losing gmem entirely.
 //
 // Both #82 and #83 must be permitted by the Sentry seccomp filter
 // (seccomp_filters.go): this runs in the Sentry via RawSyscall, not as a forwarded
@@ -61,43 +64,43 @@ func uvmIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](ui *uvmIoctlStat
 // the application's, so there is no uvmIoctlState. It is best-effort: a kernel
 // without gmem support fails the ioctl, and the error is returned for the caller
 // to log and ignore.
-func setGmemLimit(hostFD int32, group, limit, floor uint64) (nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS, error) {
-	params := nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS{Group: group, Limit: limit, Floor: floor}
-	_, _, errno := unix.RawSyscall(unix.SYS_IOCTL, uintptr(hostFD), uintptr(nvgpu.UVM_SET_GMEM_LIMIT_V2), uintptr(unsafe.Pointer(&params)))
-	runtime.KeepAlive(&params)
-	if errno == unix.ENOTTY || errno == unix.EINVAL {
-		// The kernel predates ioctl #83 (the group->swapped counter), so the V2
-		// number is unroutable. Fall back to the original #82 (48-byte) so gmem
-		// still activates and the residency cap is enforced; swapped is unknown and
-		// reported 0. A new runsc on an old module thus degrades to "gmem on,
-		// swapped unknown" rather than gmem off entirely.
-		v1 := nvgpu.UVM_SET_GMEM_LIMIT_PARAMS{Group: group, Limit: limit, Floor: floor}
-		_, _, errno = unix.RawSyscall(unix.SYS_IOCTL, uintptr(hostFD), uintptr(nvgpu.UVM_SET_GMEM_LIMIT), uintptr(unsafe.Pointer(&v1)))
-		runtime.KeepAlive(&v1)
-		if errno != 0 {
-			return params, errno
+func setGmemLimit(hostFD int32, group, limit, floor uint64, tryV2 bool) (nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS, bool, error) {
+	var params nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS
+	if tryV2 {
+		params = nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS{Group: group, Limit: limit, Floor: floor}
+		_, _, errno := unix.RawSyscall(unix.SYS_IOCTL, uintptr(hostFD), uintptr(nvgpu.UVM_SET_GMEM_LIMIT_V2), uintptr(unsafe.Pointer(&params)))
+		runtime.KeepAlive(&params)
+		if errno == 0 {
+			// The ioctl returns 0 even when the kernel declined to act -- notably
+			// when the fd has no va_space yet (UVM_INITIALIZE has not run):
+			// UVM_ROUTE_CMD_STACK_INIT_CHECK sets RMStatus=NV_ERR_ILLEGAL_ACTION and
+			// skips the set. Treat any non-NV_OK status as failure, so the caller
+			// does not mark gmem active on a cap that was never actually applied.
+			if params.RMStatus != nvgpu.NV_OK {
+				return params, true, fmt.Errorf("UVM_SET_GMEM_LIMIT_V2 returned status %#x", params.RMStatus)
+			}
+			return params, true, nil
 		}
-		if v1.RMStatus != nvgpu.NV_OK {
-			return params, fmt.Errorf("UVM_SET_GMEM_LIMIT (#82 fallback) returned status %#x", v1.RMStatus)
-		}
-		params.ResidentBytes = v1.ResidentBytes
-		params.EvictedBytes = v1.EvictedBytes
-		params.SwappedBytes = 0 // not reported by #82
-		params.RMStatus = v1.RMStatus
-		return params, nil
+		// Any non-zero errno means this kernel does not route #83 (ENOSYS when its
+		// UVM ioctl switch has no #83 case and builtin tests are off, ENOTTY/EINVAL
+		// elsewhere). Fall back to #82; the caller remembers usedV2==false and stops
+		// issuing #83, whose un-rate-limited "ioctl 83 not found" would otherwise
+		// spam the kernel log at the refresh rate.
 	}
+	v1 := nvgpu.UVM_SET_GMEM_LIMIT_PARAMS{Group: group, Limit: limit, Floor: floor}
+	_, _, errno := unix.RawSyscall(unix.SYS_IOCTL, uintptr(hostFD), uintptr(nvgpu.UVM_SET_GMEM_LIMIT), uintptr(unsafe.Pointer(&v1)))
+	runtime.KeepAlive(&v1)
 	if errno != 0 {
-		return params, errno
+		return params, false, errno
 	}
-	// The ioctl returns 0 even when the kernel declined to act -- notably when the
-	// fd has no va_space yet (UVM_INITIALIZE has not run): UVM_ROUTE_CMD_STACK_INIT_
-	// CHECK sets RMStatus=NV_ERR_ILLEGAL_ACTION and skips the set. Treat any non-
-	// NV_OK status as failure, so the caller does not mark gmem active (and enable
-	// managed overcommit) on a cap that was never actually applied.
-	if params.RMStatus != nvgpu.NV_OK {
-		return params, fmt.Errorf("UVM_SET_GMEM_LIMIT_V2 returned status %#x", params.RMStatus)
+	if v1.RMStatus != nvgpu.NV_OK {
+		return params, false, fmt.Errorf("UVM_SET_GMEM_LIMIT (#82) returned status %#x", v1.RMStatus)
 	}
-	return params, nil
+	params.ResidentBytes = v1.ResidentBytes
+	params.EvictedBytes = v1.EvictedBytes
+	params.SwappedBytes = 0 // not reported by #82
+	params.RMStatus = v1.RMStatus
+	return params, false, nil
 }
 
 // BufferReadAt implements memmap.File.BufferReadAt.

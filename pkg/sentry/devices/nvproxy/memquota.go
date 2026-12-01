@@ -347,6 +347,11 @@ type memAccount struct {
 	gmemEvicted  uint64
 	gmemSwapped  uint64
 	gmemActive   bool
+	// gmemV2Unsupported is set once a gmem ioctl falls back from #83 to #82, i.e.
+	// the kernel does not route UVM_SET_GMEM_LIMIT_V2. Later calls then issue #82
+	// directly, so the unroutable #83 (its kernel log line is not rate-limited) is
+	// not re-probed every refresh. Guarded by mu.
+	gmemV2Unsupported bool
 
 	// managedEnforced is the managed-memory limit (bytes) currently asserted on the
 	// kernel via UVM_SET_GMEM_LIMIT. It starts at managedLimit (no squeeze) and is
@@ -720,11 +725,30 @@ func (a *memAccount) refreshGmem() {
 	if fd < 0 {
 		return
 	}
-	params, err := setGmemLimit(fd, group, limit, floor)
+	params, err := a.gmemSet(fd, group, limit, floor)
 	if err != nil {
 		return
 	}
 	a.markGmemActive(params.ResidentBytes, params.EvictedBytes, params.SwappedBytes)
+}
+
+// gmemSet issues the gmem control ioctl on fd for this account's group, preferring
+// the V2 ioctl (#83, with swapped) but falling back to #82 on a kernel that does
+// not route #83, and remembering that fallback (gmemV2Unsupported) so later calls
+// issue #82 directly rather than re-probing the unroutable #83. The ioctl is a
+// blocking host call, issued without mu held. Best-effort: the error is returned
+// for the caller to log and ignore.
+func (a *memAccount) gmemSet(fd int32, group, limit, floor uint64) (nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS, error) {
+	a.mu.Lock()
+	tryV2 := !a.gmemV2Unsupported
+	a.mu.Unlock()
+	params, usedV2, err := setGmemLimit(fd, group, limit, floor, tryV2)
+	if err == nil && tryV2 && !usedV2 {
+		a.mu.Lock()
+		a.gmemV2Unsupported = true
+		a.mu.Unlock()
+	}
+	return params, err
 }
 
 // markGmemActive records that the kernel answered the gmem control ioctl -- so
