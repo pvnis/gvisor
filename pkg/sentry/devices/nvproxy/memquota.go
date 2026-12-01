@@ -350,6 +350,11 @@ type memAccount struct {
 	// after Register().
 	managedOnly bool
 
+	// tenant identifies this sandbox's owner (e.g. its Kubernetes namespace) for
+	// the scheduler's per-sandbox memory metrics. It is reported to the broker in
+	// Hello and has no effect on enforcement. Immutable after Register().
+	tenant string
+
 	// managedSwapped is managed memory this sandbox currently has paged to the
 	// host, and demand is bytes it is blocked trying to allocate. Both are
 	// reported to the scheduler: managedSwapped so it knows a working set is not
@@ -703,6 +708,13 @@ func (a *memAccount) contract() (pinnedCap, managedCap, managedFloor uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.gpuDevLimit, a.managedLimit, a.managedFloor
+}
+
+// tenantID returns the sandbox's owner for metering (empty if unset).
+func (a *memAccount) tenantID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.tenant
 }
 
 // report returns the sandbox's current memory usage for the scheduler: pinned

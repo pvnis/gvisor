@@ -198,6 +198,9 @@ type serverConn struct {
 	managedFloor uint64
 	tier         int
 
+	// tenant labels this sandbox's owner for metrics only (from Hello).
+	tenant string
+
 	// devices are the devices this sandbox is currently registered with. It
 	// starts empty and is reconciled against what runsc announced.
 	devices []DeviceID
@@ -309,6 +312,7 @@ func (s *Server) handle(nc net.Conn) {
 		managedCap:    hello.ManagedCap,
 		managedFloor:  hello.ManagedFloor,
 		tier:          hello.Tier,
+		tenant:        hello.Tenant,
 		lastAllowance: make(map[DeviceID]time.Duration),
 		pid:           hello.PID,
 	}
@@ -397,6 +401,7 @@ func (s *Server) registerLocked(sc *serverConn, devices []DeviceID) {
 			}
 			if err := ctrl.Admit(&gcgroup.Group{
 				ID:           string(sc.id),
+				Tenant:       sc.tenant,
 				PinnedCap:    sc.pinnedCap,
 				ManagedCap:   sc.managedCap,
 				ManagedFloor: sc.managedFloor,

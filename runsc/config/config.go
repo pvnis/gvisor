@@ -401,6 +401,10 @@ type Config struct {
 	// bypassed from inside the sandbox.
 	NVProxyManagedOnly bool `flag:"nvproxy-managed-only"`
 
+	// NVProxyTenant labels this sandbox's owner (e.g. its Kubernetes namespace)
+	// for the GPU scheduler's per-sandbox memory metrics. No effect on scheduling.
+	NVProxyTenant string `flag:"nvproxy-tenant"`
+
 	// NVProxyMaxTimesliceUs is the longest GPU scheduler timeslice, in
 	// microseconds, that the sandbox may request for its channel groups. Zero
 	// means no limit.

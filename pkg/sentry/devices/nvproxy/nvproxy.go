@@ -81,6 +81,11 @@ type Options struct {
 	// not defeatable from inside the sandbox.
 	ManagedOnly bool
 
+	// Tenant identifies the sandbox's owner (e.g. its Kubernetes namespace) for
+	// the GPU scheduler's per-sandbox memory metrics. Reported in Hello; no
+	// effect on enforcement or scheduling.
+	Tenant string
+
 	// MaxTimesliceUs is the longest GPU scheduler timeslice, in microseconds,
 	// that the sandbox may request. Zero means no limit.
 	MaxTimesliceUs uint64
@@ -190,6 +195,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 	nvp.memAcct.managedLimit = opts.ManagedMemoryLimit
 	nvp.memAcct.managedFloor = opts.ManagedMemoryFloor
 	nvp.memAcct.managedOnly = opts.ManagedOnly
+	nvp.memAcct.tenant = opts.Tenant
 	// The enforced limit starts at the static cap -- no squeeze until the scheduler
 	// issues a memory directive (applyMemDirective).
 	nvp.memAcct.managedEnforced = opts.ManagedMemoryLimit

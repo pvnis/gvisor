@@ -16,7 +16,9 @@ package cmd
 
 import (
 	"context"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"time"
 
@@ -36,6 +38,7 @@ type GPUScheduler struct {
 	measure        bool
 	runlistControl string
 	deviceHeadroom uint64
+	metricsAddr    string
 }
 
 // Name implements subcommands.Command.Name.
@@ -85,6 +88,7 @@ func (g *GPUScheduler) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&g.measure, "measure-usage", true, "judge sandboxes by what they take from the GPU, as reported by nvidia-smi, rather than by whether they submitted anything. Scheduling continues without it if nvidia-smi cannot be run.")
 	f.StringVar(&g.runlistControl, "runlist-control", "", "path of the ghost-instrumented driver's runlist control (e.g. /proc/driver/nvidia/gpusched). When set, the scheduler divides each GPU by driving the hardware runlist -- detach/attach and per-TSG timeslice -- which binds doorbell-submission workloads (cuBLAS) the compute gate cannot. Requires the ghost driver; empty leaves enforcement to the gate.")
 	f.Uint64Var(&g.deviceHeadroom, "device-headroom-per-container", gpusched.DefaultDeviceHeadroomPerContainer, "device memory in bytes reserved per sandbox below a GPU's physical memory when deciding device pressure, for a CUDA context's device footprint beyond what the sandbox reports (~300 MiB/context on A6000-class GPUs, GPU/driver-dependent). Only meaningful with memory scheduling.")
+	f.StringVar(&g.metricsAddr, "metrics-addr", "", "if set (e.g. \":9402\"), serve per-sandbox GPU memory metrics in Prometheus format at /metrics on this address, with /healthz. Empty disables the listener entirely.")
 }
 
 // FetchSpec implements util.SubCommand.FetchSpec.
@@ -157,6 +161,25 @@ func (g *GPUScheduler) Execute(_ context.Context, f *flag.FlagSet, args ...any) 
 			server.SetEnforcer(&gpusched.ProcfsEnforcer{Path: g.runlistControl})
 			log.Infof("Dividing each GPU by its hardware runlist via %q", g.runlistControl)
 		}
+	}
+
+	if g.metricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			server.WriteMetrics(w)
+		})
+		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, "ok\n")
+		})
+		hs := &http.Server{Addr: g.metricsAddr, Handler: mux}
+		defer hs.Close()
+		go func() {
+			log.Infof("GPU scheduler metrics at http://%s/metrics", g.metricsAddr)
+			if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Warningf("GPU scheduler metrics server stopped: %v", err)
+			}
+		}()
 	}
 
 	log.Infof("GPU scheduler listening on %q with a period of %v", g.socket, g.period)

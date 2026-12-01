@@ -78,6 +78,12 @@ type Hello struct {
 	ManagedCap   uint64 `json:"managed_cap,omitempty"`
 	ManagedFloor uint64 `json:"managed_floor,omitempty"`
 	Tier         int    `json:"tier,omitempty"`
+
+	// Tenant identifies the owner of this sandbox for metering (e.g. the
+	// Kubernetes namespace). It is set by runsc from configuration and only
+	// labels the scheduler's per-sandbox memory metrics; it has no effect on
+	// scheduling. Empty is fine.
+	Tenant string `json:"tenant,omitempty"`
 }
 
 // AllDevices is the device name meaning every GPU on the host, which is what a

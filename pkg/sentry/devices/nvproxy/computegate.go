@@ -711,6 +711,7 @@ func (g *computeGate) follow(schedFD int, id string, weight uint64, percent uint
 			// The memory contract places the sandbox under the scheduler's memory
 			// controller alongside its compute share.
 			hello.PinnedCap, hello.ManagedCap, hello.ManagedFloor = acct.contract()
+			hello.Tenant = acct.tenantID()
 		}
 		if err := conn.SendHello(hello); err != nil {
 			log.Warningf("nvproxy: announcing to the GPU scheduler: %v", err)
