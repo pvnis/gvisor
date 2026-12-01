@@ -395,6 +395,12 @@ type Config struct {
 	// Zero means none is protected.
 	NVProxyManagedMemoryFloor uint64 `flag:"nvproxy-managed-memory-floor"`
 
+	// NVProxyManagedOnly denies the sandbox all pinned device-VRAM allocation,
+	// leaving only managed (CUDA unified) memory, whose device footprint is
+	// bounded by NVProxyManagedMemoryLimit. Sentry-enforced, so it cannot be
+	// bypassed from inside the sandbox.
+	NVProxyManagedOnly bool `flag:"nvproxy-managed-only"`
+
 	// NVProxyMaxTimesliceUs is the longest GPU scheduler timeslice, in
 	// microseconds, that the sandbox may request for its channel groups. Zero
 	// means no limit.

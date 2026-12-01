@@ -56,6 +56,7 @@ const (
 	flagNVProxyGPUMemLimitPerDev = "nvproxy-gpu-memory-limit-per-device"
 	flagNVProxyManagedMemLimit   = "nvproxy-managed-memory-limit"
 	flagNVProxyManagedMemFloor   = "nvproxy-managed-memory-floor"
+	flagNVProxyManagedOnly       = "nvproxy-managed-only"
 	flagNVProxyMinComputePreempt = "nvproxy-min-compute-preemption"
 	flagNVProxyGPUPreempt        = "nvproxy-gpu-preempt"
 	flagNVProxyGPUUnschedule     = "nvproxy-gpu-unschedule"
@@ -210,6 +211,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Uint64(flagNVProxyGPUMemLimitPerDev, 0, "maximum number of bytes of device memory that the sandbox may allocate on any one GPU, and the size each GPU reports to it. Needed for a sandbox given a share of several GPUs, where --nvproxy-gpu-memory-limit bounds only the total. Unified memory is not attributable to a GPU and counts against --nvproxy-gpu-memory-limit only. 0 means no limit.")
 	flagSet.Uint64(flagNVProxyManagedMemLimit, 0, "maximum number of bytes of managed memory (CUDA unified memory) the sandbox may reserve. Managed memory is paged to host under pressure; once eviction is enabled this may be set larger than the device share to overcommit. 0 means managed memory is bounded by --nvproxy-gpu-memory-limit alone.")
 	flagSet.Uint64(flagNVProxyManagedMemFloor, 0, "bytes of managed memory kept resident for the sandbox under device-wide pressure, reported to the GPU scheduler so it is honored across sandboxes. 0 means none is protected.")
+	flagSet.Bool(flagNVProxyManagedOnly, false, "deny the sandbox all pinned device-VRAM allocation, leaving only managed (CUDA unified) memory, whose device footprint is bounded by --nvproxy-managed-memory-limit via the kernel gmem residency cap. Enforced in the Sentry, so a direct cudaMalloc gets a clean out-of-memory error rather than pinned memory; cannot be bypassed from inside the sandbox.")
 	flagSet.String("nvproxy-allowed-driver-capabilities", "utility,compute", "Comma separated list of NVIDIA driver capabilities that are allowed to be requested by the container. If 'all' is specified here, it is resolved to all driver capabilities supported in nvproxy. If 'all' is requested by the container, it is resolved to this list.")
 	flagSet.Bool("amdproxy", false, "WIP: enable support for AMD GPUs. AMD GPU support gets automatically enabled if /dev/kfd is present in the OCI spec.")
 	flagSet.Uint64(flagAMDProxyGPUMemLimit, 0, "maximum number of bytes of AMD GPU device memory that the sandbox may allocate at once. The limit is applied where the application's ioctls are interpreted, so sandboxed code cannot bypass it. 0 means no limit.")

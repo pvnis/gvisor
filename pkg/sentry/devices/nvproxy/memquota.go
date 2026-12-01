@@ -56,6 +56,16 @@ const (
 	// workload that deliberately oversubscribes, reserving far more than it
 	// backs, is charged for what it reserved.
 	memKindUVMVA
+
+	// memKindDeviceUnvalidated is an allocation class that can back device
+	// (framebuffer) memory but whose accounting has not been validated against
+	// hardware -- the EGM and NVLink/NVSwitch-fabric classes. It is NOT charged
+	// against the GPU budget (countsAgainstGPULimit returns false for it, so its
+	// accounting is unchanged from when these classes were memKindNone), but it
+	// IS denied under managedOnly, because on EGM/NVSwitch hardware such an
+	// allocation could consume local framebuffer and so would be a way around a
+	// "no pinned device memory" policy.
+	memKindDeviceUnvalidated
 )
 
 // String implements fmt.Stringer.String.
@@ -69,6 +79,8 @@ func (k memKind) String() string {
 		return "pinned-host"
 	case memKindUVMVA:
 		return "uvm-va"
+	case memKindDeviceUnvalidated:
+		return "device-unvalidated"
 	default:
 		return "unknown"
 	}
@@ -125,12 +137,16 @@ var memClassKinds = map[nvgpu.ClassID]memKind{
 	// another node, or only a mapping of memory already charged elsewhere, and
 	// which field of its allocation parameters carries the size. Until then a
 	// sandbox on such a system can allocate these without being charged; see
-	// the memory limit section of g3doc/user_guide/gpu.md.
-	nvgpu.NV_MEMORY_EXTENDED_USER:       memKindNone,
-	nvgpu.NV_MEMORY_FABRIC:              memKindNone,
-	nvgpu.NV_MEMORY_MULTICAST_FABRIC:    memKindNone,
-	nvgpu.NV_MEMORY_FABRIC_IMPORTED_REF: memKindNone,
-	nvgpu.NV_MEMORY_EXPORT:              memKindNone,
+	// the memory limit section of g3doc/user_guide/gpu.md. They are classed
+	// memKindDeviceUnvalidated rather than memKindNone: still uncharged (the
+	// accounting is unchanged), but DENIED under managedOnly, since on EGM/
+	// NVSwitch hardware such an allocation could back local framebuffer and so
+	// evade a "no pinned device memory" policy.
+	nvgpu.NV_MEMORY_EXTENDED_USER:       memKindDeviceUnvalidated,
+	nvgpu.NV_MEMORY_FABRIC:              memKindDeviceUnvalidated,
+	nvgpu.NV_MEMORY_MULTICAST_FABRIC:    memKindDeviceUnvalidated,
+	nvgpu.NV_MEMORY_FABRIC_IMPORTED_REF: memKindDeviceUnvalidated,
+	nvgpu.NV_MEMORY_EXPORT:              memKindDeviceUnvalidated,
 
 	// Reviewed; these hold no memory charged to the sandbox. They are clients,
 	// devices, channels, contexts, engine objects, events and similar. Note
@@ -324,6 +340,16 @@ type memAccount struct {
 	// Register().
 	managedFloor uint64
 
+	// managedOnly, when set, denies this sandbox all pinned device-VRAM
+	// allocation (memKindVRAM, and the unvalidated device classes
+	// memKindDeviceUnvalidated): only managed (CUDA unified) memory is usable,
+	// whose device footprint is bounded by the kernel gmem residency cap
+	// (managedLimit). It is enforced in the sentry, so it cannot be bypassed
+	// from inside the sandbox -- a direct cudaMalloc returns a clean
+	// cudaErrorMemoryAllocation rather than obtaining pinned memory. Immutable
+	// after Register().
+	managedOnly bool
+
 	// managedSwapped is managed memory this sandbox currently has paged to the
 	// host, and demand is bytes it is blocked trying to allocate. Both are
 	// reported to the scheduler: managedSwapped so it knows a working set is not
@@ -448,6 +474,15 @@ func (a *memAccount) admitLocked(kind memKind, size uint64) bool {
 //
 // Preconditions: a.mu must be locked.
 func (a *memAccount) admitOnLocked(kind memKind, size uint64, dev devKey) bool {
+	// managedOnly denies all pinned device-VRAM: real framebuffer (memKindVRAM)
+	// and the unvalidated device classes (memKindDeviceUnvalidated, EGM/fabric),
+	// which could back local framebuffer on EGM/NVSwitch hardware. The tenant is
+	// left with managed (CUDA unified) memory only, bounded by the gmem residency
+	// cap. Checked before the countsAgainstGPULimit early-return so it also covers
+	// memKindDeviceUnvalidated, which is otherwise uncharged and admitted.
+	if a.managedOnly && (kind == memKindVRAM || kind == memKindDeviceUnvalidated) {
+		return false
+	}
 	if !kind.countsAgainstGPULimit() {
 		return true
 	}

@@ -622,6 +622,35 @@ func TestNoLimitAdmitsEverything(t *testing.T) {
 	checkUsage(t, nvp, 1<<40, 0)
 }
 
+// TestManagedOnlyDeniesPinned verifies that the managedOnly switch denies pinned
+// device VRAM and the unvalidated device classes (EGM/fabric) while still
+// admitting managed (UVM VA) memory, and that it is inert when unset.
+func TestManagedOnlyDeniesPinned(t *testing.T) {
+	const size = 1 << 30
+	for _, tc := range []struct {
+		name        string
+		managedOnly bool
+		kind        memKind
+		wantAdmit   bool
+	}{
+		{"managedOnly denies vram", true, memKindVRAM, false},
+		{"managedOnly denies unvalidated device", true, memKindDeviceUnvalidated, false},
+		{"managedOnly admits managed", true, memKindUVMVA, true},
+		{"off admits vram", false, memKindVRAM, true},
+		{"off admits unvalidated device", false, memKindDeviceUnvalidated, true},
+		{"off admits managed", false, memKindUVMVA, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &memAccount{managedOnly: tc.managedOnly}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if got := a.admitLocked(tc.kind, size); got != tc.wantAdmit {
+				t.Errorf("admitLocked(%v) with managedOnly=%v = %v, want %v", tc.kind, tc.managedOnly, got, tc.wantAdmit)
+			}
+		})
+	}
+}
+
 // fbParams builds NV2080_CTRL_CMD_FB_GET_INFO_V2 parameters reporting the
 // given total and free sizes, in bytes.
 func fbParams(total, free uint64) *nvgpu.NV2080_CTRL_FB_GET_INFO_V2_PARAMS {
@@ -793,7 +822,7 @@ func TestMemClassKindsCoversAccountedClasses(t *testing.T) {
 		{nvgpu.NV01_MEMORY_LOCAL_PRIVILEGED, memKindVRAM},
 		{nvgpu.NV01_MEMORY_SYSTEM, memKindPinnedHost},
 		{nvgpu.NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, memKindPinnedHost},
-		{nvgpu.NV_MEMORY_EXTENDED_USER, memKindNone},
+		{nvgpu.NV_MEMORY_EXTENDED_USER, memKindDeviceUnvalidated},
 	} {
 		if got := memKindOfClass(test.class); got != test.want {
 			t.Errorf("memKindOfClass(%v) = %v, want %v", test.class, got, test.want)

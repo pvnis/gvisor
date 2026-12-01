@@ -74,6 +74,13 @@ type Options struct {
 	// none is protected.
 	ManagedMemoryFloor uint64
 
+	// ManagedOnly, when true, denies the sandbox all pinned device-VRAM
+	// allocation, leaving only managed (CUDA unified) memory, whose device
+	// footprint is bounded by ManagedMemoryLimit via the kernel gmem cap. It is
+	// the sentry-enforced half of a "managed memory only" tenant policy and is
+	// not defeatable from inside the sandbox.
+	ManagedOnly bool
+
 	// MaxTimesliceUs is the longest GPU scheduler timeslice, in microseconds,
 	// that the sandbox may request. Zero means no limit.
 	MaxTimesliceUs uint64
@@ -182,6 +189,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 	nvp.memAcct.gpuDevLimit = opts.GPUMemoryLimitPerDevice
 	nvp.memAcct.managedLimit = opts.ManagedMemoryLimit
 	nvp.memAcct.managedFloor = opts.ManagedMemoryFloor
+	nvp.memAcct.managedOnly = opts.ManagedOnly
 	// The enforced limit starts at the static cap -- no squeeze until the scheduler
 	// issues a memory directive (applyMemDirective).
 	nvp.memAcct.managedEnforced = opts.ManagedMemoryLimit
