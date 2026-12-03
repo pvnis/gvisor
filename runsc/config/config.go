@@ -437,6 +437,13 @@ type Config struct {
 	// scheduled and keeps whatever fixed share it was configured with.
 	NVProxyGPUSchedulerSocket string `flag:"nvproxy-gpu-scheduler-socket"`
 
+	// NVProxyGpucpdSocket is the path of a gpucpd (Rust GPU control-plane daemon,
+	// ADR-0001) registration socket. When set, the sandbox announces itself to
+	// gpucpd host-side at start (a shadow of NVProxyGPUSchedulerSocket) so the
+	// daemon learns the real tenant set. Empty means no announce; nothing else
+	// about the sandbox changes. Additive and off by default.
+	NVProxyGpucpdSocket string `flag:"nvproxy-gpucpd-socket"`
+
 	// NVProxyGPUWeight is this sandbox's share of a GPU relative to the others
 	// scheduled alongside it. Zero is treated as one.
 	NVProxyGPUWeight uint64 `flag:"nvproxy-gpu-weight"`
