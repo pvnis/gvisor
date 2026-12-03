@@ -159,9 +159,11 @@ type Sandbox struct {
 	// ID as the first container run in the sandbox.
 	ID string `json:"id"`
 
-	// GpucpdSocket is the gpucpd registration socket this sandbox announced to at
-	// start (ADR-0001 P2a), persisted so destroy() can send a Goodbye from the
-	// later `runsc delete` process. Empty unless --nvproxy-gpucpd-socket was set.
+	// GpucpdSocket is the gpucpd registration socket (ADR-0001), or empty. It
+	// is set when the sandbox is created, so that it is saved with the root
+	// container: under CRI the sandbox is destroyed through the root (pause)
+	// container's state, which is where destroy() must find it to send the
+	// Goodbye.
 	GpucpdSocket string `json:"gpucpdSocket"`
 
 	// PodName is the name of the Kubernetes Pod (if any) that this sandbox
@@ -551,12 +553,11 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 			announceToGPUScheduler(conf.NVProxyGPUSchedulerSocket, s.ID, 0, devices)
 		}
 	}
-	// ADR-0001 P2a shadow: announce the same tenant facts to gpucpd, host-side.
-	// Additive and independent of the scheduler socket; off unless the flag is set.
+	// The same, to gpucpd. A Hello is an upsert keyed on the group, so each
+	// container of a pod announcing its GPUs adds to the sandbox's set.
 	if conf.NVProxyGpucpdSocket != "" {
-		// s.GpucpdSocket is set in New() (root state) for the teardown Goodbye.
 		if devices := specutils.NvidiaDeviceNames(spec, conf); len(devices) > 0 {
-			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyGPUWeight)
+			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, int(s.Pid.Load()), devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyGPUWeight)
 		}
 	}
 	return nil
@@ -1453,6 +1454,14 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 	if conf.NVProxyGPUSchedulerSocket != "" {
 		announceToGPUScheduler(conf.NVProxyGPUSchedulerSocket, s.ID, cmd.Process.Pid, specutils.NvidiaDeviceNames(args.Spec, conf))
 	}
+	// And to gpucpd, if the root container holds a GPU itself, as it does under
+	// Docker or a plain `runsc run`. Under CRI the root is the pause container,
+	// which holds none, and the Hello comes from StartSubcontainer instead.
+	if conf.NVProxyGpucpdSocket != "" {
+		if devices := specutils.NvidiaDeviceNames(args.Spec, conf); len(devices) > 0 {
+			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, cmd.Process.Pid, devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyGPUWeight)
+		}
+	}
 
 	return nil
 }
@@ -1606,7 +1615,8 @@ func (s *Sandbox) destroy() error {
 		}
 	}
 
-	// ADR-0001 P2a shadow: tell gpucpd this tenant is gone (best-effort).
+	// Tell gpucpd the tenant is gone. Best effort: a daemon that misses it
+	// still sees the group's residency fall to nothing.
 	if s.GpucpdSocket != "" {
 		goodbyeToGpucpd(s.GpucpdSocket, s.ID)
 	}
@@ -2737,119 +2747,4 @@ func announceToGPUScheduler(socket, id string, pid int, devices []string) {
 		lastErr = err
 	}
 	log.Warningf("Not reporting sandbox %q to the GPU scheduler after %d attempts; it will be scheduled without measuring what it uses and without knowing which GPU it is on: %v", id, attempts, lastErr)
-}
-
-// --- ADR-0001 P2a: host-side shadow registration with the gpucpd daemon. ---
-// A mirror of announceToGPUScheduler that speaks gpucpd's P0 wire (length-prefixed
-// gpucp.registration.v1 protobuf over a UDS). Host-side only: the gmem group id is a
-// pure function of the container id, so no Sentry/nvproxy change or fd plumbing is
-// needed. Fire-and-forget, flag-gated; zero effect unless --nvproxy-gpucpd-socket set.
-
-// announceToGpucpd sends a Hello so the daemon learns this tenant (group id, GPUs,
-// managed cap, weight).
-func announceToGpucpd(socket, id string, devices []string, managedCap, weight uint64) {
-	gpucpdSend(socket, gpucpdEnvelope(1, gpucpdEncodeHello(id, gpucpdGroupID(id), devices, managedCap, weight)), id, "Hello")
-}
-
-// goodbyeToGpucpd tells the daemon the tenant is gone. The host-side announce is
-// connectionless, so send an explicit Goodbye rather than relying on a closed conn.
-func goodbyeToGpucpd(socket, id string) {
-	var g []byte
-	g = gpucpdVarint(g, 1, gpucpdGroupID(id)) // Goodbye.group_id = 1
-	gpucpdSend(socket, gpucpdEnvelope(4, g), id, "Goodbye")
-}
-
-// gpucpdGroupID replicates nvproxy.gmemGroupID bit-for-bit (FNV-1a 64-bit, forced
-// non-zero) so the host names the same kernel gmem group the Sentry enrolled.
-func gpucpdGroupID(containerID string) uint64 {
-	const (
-		fnvOffset64 = 14695981039346656037
-		fnvPrime64  = 1099511628211
-	)
-	h := uint64(fnvOffset64)
-	for i := 0; i < len(containerID); i++ {
-		h ^= uint64(containerID[i])
-		h *= fnvPrime64
-	}
-	if h == 0 {
-		h = fnvOffset64
-	}
-	return h
-}
-
-// gpucpdSend dials the daemon UDS and writes one length-prefixed frame (u32-LE length
-// + payload, matching the daemon's wire framing), with the same short fixed backoff as
-// announceToGPUScheduler. Fire-and-forget.
-func gpucpdSend(socket string, payload []byte, id, what string) {
-	n := uint32(len(payload))
-	frame := append([]byte{byte(n), byte(n >> 8), byte(n >> 16), byte(n >> 24)}, payload...)
-	const attempts = 5
-	var lastErr error
-	for i := 0; i < attempts; i++ {
-		if i > 0 {
-			time.Sleep(100 * time.Millisecond)
-		}
-		conn, err := net.DialTimeout("unix", socket, 2*time.Second)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		_, err = conn.Write(frame)
-		conn.Close()
-		if err == nil {
-			return
-		}
-		lastErr = err
-	}
-	log.Warningf("gpucpd shadow: sandbox %q %s not delivered after %d attempts: %v", id, what, attempts, lastErr)
-}
-
-// --- Minimal proto3 wire encoder matching gpu-control-plane's registration.proto;
-// only the few fields the shadow Hello/Goodbye need. ---
-
-func gpucpdUvarint(b []byte, v uint64) []byte {
-	for v >= 0x80 {
-		b = append(b, byte(v)|0x80)
-		v >>= 7
-	}
-	return append(b, byte(v))
-}
-
-// gpucpdVarint appends a varint (wire type 0) field.
-func gpucpdVarint(b []byte, field int, v uint64) []byte {
-	b = gpucpdUvarint(b, uint64(field)<<3)
-	return gpucpdUvarint(b, v)
-}
-
-// gpucpdLen appends a length-delimited (wire type 2) field: strings, bytes, submsgs.
-func gpucpdLen(b []byte, field int, data []byte) []byte {
-	b = gpucpdUvarint(b, uint64(field)<<3|2)
-	b = gpucpdUvarint(b, uint64(len(data)))
-	return append(b, data...)
-}
-
-// gpucpdEncodeHello builds a registration.v1 Hello. proto3 omits zero-valued fields;
-// they decode back to zero (uncapped / default) on the daemon.
-func gpucpdEncodeHello(id string, groupID uint64, devices []string, managedCap, weight uint64) []byte {
-	var h []byte
-	h = gpucpdVarint(h, 1, 1)       // protocol_version = 1
-	h = gpucpdLen(h, 2, []byte(id)) // container_id
-	h = gpucpdVarint(h, 3, groupID) // group_id (self-assigned, non-zero)
-	for _, d := range devices {
-		h = gpucpdLen(h, 4, []byte(d)) // gpu_uuid (repeated)
-	}
-	if managedCap > 0 {
-		var mem []byte
-		mem = gpucpdVarint(mem, 1, managedCap) // MemSpec.cap (floor unknown host-side)
-		h = gpucpdLen(h, 5, mem)               // managed
-	}
-	if weight > 0 {
-		h = gpucpdVarint(h, 8, weight) // weight
-	}
-	return h
-}
-
-// gpucpdEnvelope wraps a message in Envelope{oneof msg}: field 1 Hello, 4 Goodbye.
-func gpucpdEnvelope(field int, msg []byte) []byte {
-	return gpucpdLen(nil, field, msg)
 }
