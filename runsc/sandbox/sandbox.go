@@ -341,6 +341,9 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		MetricServerAddress: conf.MetricServer,
 		MountHints:          args.MountHints,
 		StartTime:           starttime.Get(),
+		// Persisted into the ROOT (pause) sandbox state so destroy() — which runs from
+		// the root container's state under k8s — can send the gpucpd Goodbye (P2a).
+		GpucpdSocket: conf.NVProxyGpucpdSocket,
 	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
@@ -551,7 +554,7 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	// ADR-0001 P2a shadow: announce the same tenant facts to gpucpd, host-side.
 	// Additive and independent of the scheduler socket; off unless the flag is set.
 	if conf.NVProxyGpucpdSocket != "" {
-		s.GpucpdSocket = conf.NVProxyGpucpdSocket
+		// s.GpucpdSocket is set in New() (root state) for the teardown Goodbye.
 		if devices := specutils.NvidiaDeviceNames(spec, conf); len(devices) > 0 {
 			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyGPUWeight)
 		}
