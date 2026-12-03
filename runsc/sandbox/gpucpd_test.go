@@ -138,6 +138,7 @@ func TestGpucpdHelloEncoding(t *testing.T) {
 		groupID:     1 << 40,
 		gpuUUIDs:    []string{"GPU-aaaa", "GPU-bbbb"},
 		managedCap:  512 << 20,
+		floor:       128 << 20,
 		weight:      30,
 		sentryPID:   4242,
 	}
@@ -152,7 +153,7 @@ func TestGpucpdHelloEncoding(t *testing.T) {
 		{num: 3, value: 1 << 40},
 		{num: 4, bytes: []byte("GPU-aaaa")},
 		{num: 4, bytes: []byte("GPU-bbbb")},
-		{num: 5, bytes: gpucpdVarint(nil, 1, 512<<20)},
+		{num: 5, bytes: gpucpdVarint(gpucpdVarint(nil, 1, 512<<20), 2, 128<<20)},
 		{num: 8, value: 30},
 		{num: 10, value: 4242},
 	}
@@ -163,6 +164,18 @@ func TestGpucpdHelloEncoding(t *testing.T) {
 		if got[i].num != want[i].num || got[i].value != want[i].value || !bytes.Equal(got[i].bytes, want[i].bytes) {
 			t.Errorf("field %d = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+
+	// A floor without a cap still sends MemSpec, with only the floor.
+	floorOnly := decodeFields(t, (&gpucpdHello{containerID: "c", groupID: 1, floor: 64 << 20}).encode())
+	var mem []byte
+	for _, f := range floorOnly {
+		if f.num == 5 {
+			mem = f.bytes
+		}
+	}
+	if !bytes.Equal(mem, gpucpdVarint(nil, 2, 64<<20)) {
+		t.Errorf("floor-only MemSpec = %x, want only floor", mem)
 	}
 
 	// Zero cap, weight and pid are omitted, as proto3 does.

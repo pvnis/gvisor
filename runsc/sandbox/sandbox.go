@@ -557,7 +557,7 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	// container of a pod announcing its GPUs adds to the sandbox's set.
 	if conf.NVProxyGpucpdSocket != "" {
 		if devices := specutils.NvidiaDeviceNames(spec, conf); len(devices) > 0 {
-			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, int(s.Pid.Load()), devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyGPUWeight)
+			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, int(s.Pid.Load()), devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyManagedMemoryFloor, conf.NVProxyGPUWeight)
 		}
 	}
 	return nil
@@ -1459,7 +1459,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 	// which holds none, and the Hello comes from StartSubcontainer instead.
 	if conf.NVProxyGpucpdSocket != "" {
 		if devices := specutils.NvidiaDeviceNames(args.Spec, conf); len(devices) > 0 {
-			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, cmd.Process.Pid, devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyGPUWeight)
+			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, cmd.Process.Pid, devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyManagedMemoryFloor, conf.NVProxyGPUWeight)
 		}
 	}
 

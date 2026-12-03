@@ -49,6 +49,7 @@ type gpucpdHello struct {
 	groupID     uint64
 	gpuUUIDs    []string
 	managedCap  uint64
+	floor       uint64
 	weight      uint64
 	sentryPID   int
 }
@@ -56,16 +57,19 @@ type gpucpdHello struct {
 // announceToGpucpd sends a Hello. devices are the names runsc found in the
 // spec; they are resolved to GPU UUIDs here, since a UUID is the only name the
 // device plugin, the driver and the daemon all agree on.
-func announceToGpucpd(socket, id string, pid int, devices []string, managedCap, weight uint64) {
+func announceToGpucpd(socket, id string, pid int, devices []string, managedCap, floor, weight uint64) {
 	h := gpucpdHello{
 		containerID: id,
 		groupID:     gpucpdGroupID(id),
 		gpuUUIDs:    gpucpdResolveUUIDs(devices, readNvidiaGPUs(nvidiaProcGPUs)),
 		managedCap:  managedCap,
+		floor:       floor,
 		weight:      weight,
 		sentryPID:   pid,
 	}
-	gpucpdSend(socket, gpucpdEnvelope(1, h.encode()), id, "Hello")
+	// A Hello the daemon misses leaves it a kernel group it cannot enforce, so
+	// it is worth retrying.
+	gpucpdSend(socket, gpucpdEnvelope(1, h.encode()), id, "Hello", 5)
 }
 
 // goodbyeToGpucpd tells the daemon the tenant is gone. Registration is
@@ -74,7 +78,10 @@ func announceToGpucpd(socket, id string, pid int, devices []string, managedCap, 
 func goodbyeToGpucpd(socket, id string) {
 	var g []byte
 	g = gpucpdVarint(g, 1, gpucpdGroupID(id)) // Goodbye.group_id
-	gpucpdSend(socket, gpucpdEnvelope(4, g), id, "Goodbye")
+	// One attempt: a daemon that is down gains nothing from a Goodbye, since
+	// it rebuilds its view from the kernel's group list when it comes back,
+	// and retrying would only slow every sandbox's teardown.
+	gpucpdSend(socket, gpucpdEnvelope(4, g), id, "Goodbye", 1)
 }
 
 // gpucpdGroupID replicates nvproxy.gmemGroupID bit-for-bit (FNV-1a 64-bit,
@@ -210,13 +217,12 @@ func isIndex(s string) bool {
 }
 
 // gpucpdSend dials the daemon's socket and writes one frame: a little-endian
-// u32 length and then the payload, as the daemon reads them. It retries
-// briefly and then gives up with a warning; registration never fails a
-// sandbox.
-func gpucpdSend(socket string, payload []byte, id, what string) {
+// u32 length and then the payload, as the daemon reads them. It makes up to
+// attempts tries, 100ms apart, and then gives up with a warning;
+// registration never fails a sandbox.
+func gpucpdSend(socket string, payload []byte, id, what string, attempts int) {
 	n := uint32(len(payload))
 	frame := append([]byte{byte(n), byte(n >> 8), byte(n >> 16), byte(n >> 24)}, payload...)
-	const attempts = 5
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
@@ -272,10 +278,15 @@ func (h *gpucpdHello) encode() []byte {
 	for _, u := range h.gpuUUIDs {
 		b = gpucpdLen(b, 4, []byte(u)) // gpu_uuid (repeated)
 	}
-	if h.managedCap > 0 {
+	if h.managedCap > 0 || h.floor > 0 {
 		var mem []byte
-		mem = gpucpdVarint(mem, 1, h.managedCap) // MemSpec.cap
-		b = gpucpdLen(b, 5, mem)                 // managed
+		if h.managedCap > 0 {
+			mem = gpucpdVarint(mem, 1, h.managedCap) // MemSpec.cap
+		}
+		if h.floor > 0 {
+			mem = gpucpdVarint(mem, 2, h.floor) // MemSpec.floor
+		}
+		b = gpucpdLen(b, 5, mem) // managed
 	}
 	if h.weight > 0 {
 		b = gpucpdVarint(b, 8, h.weight) // weight
