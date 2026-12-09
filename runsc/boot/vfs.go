@@ -1751,7 +1751,7 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 					info.rdmaPolicy.SetRegistry(tenant, rdmaproxy.NewSocketRegistryClient(sock))
 					log.Infof("rdmaproxy: connection-setup isolation active for tenant %q via node-agent socket %s", tenant, sock)
 				} else {
-					log.Infof("rdmaproxy: no %q annotation; RDMA connection-setup isolation inactive (single-tenant passthrough)", "dev.gvisor.rdma/tenant")
+					log.Infof("rdmaproxy: no %q annotation; RDMA connection-setup isolation inactive (single-tenant passthrough)", "dev.gvisor.rdma.tenant")
 				}
 			}
 			if err := rdmaproxy.RegisterUverbsDevice(vfsObj, devSpec.Path, major, minor, info.rdmaPolicy); err != nil {

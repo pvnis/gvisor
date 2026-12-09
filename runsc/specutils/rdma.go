@@ -52,11 +52,20 @@ const (
 	// annotationRDMATenant carries the sandbox's tenant identity for RDMA
 	// connection-setup isolation. It MUST be set by the platform (not by the
 	// tenant) — it is the authority the rdmaproxy peer-tenant check trusts.
-	annotationRDMATenant = "dev.gvisor.rdma/tenant"
+	//
+	// The key is dot-separated (not "dev.gvisor.rdma/tenant") on purpose: CRI
+	// filters pod annotations against the runtime handler's pod_annotations
+	// allowlist with filepath.Match, whose "*" does NOT cross a "/". The cluster
+	// allowlists "dev.gvisor.*" (as nvproxy's dev.gvisor.flag.* annotations rely
+	// on), so a "/"-containing key is silently dropped by CRI and never reaches
+	// the sandbox spec — leaving isolation inert (a passthrough sandbox). A
+	// dot-only key matches the existing allowlist with no containerd reconfig.
+	annotationRDMATenant = "dev.gvisor.rdma.tenant"
 
 	// annotationRDMARegistrySocket optionally overrides the host-local path of
-	// the node agent socket the rdmaproxy registry client connects to.
-	annotationRDMARegistrySocket = "dev.gvisor.rdma/registry-socket"
+	// the node agent socket the rdmaproxy registry client connects to. Dot-form
+	// for the same CRI allowlist reason as annotationRDMATenant.
+	annotationRDMARegistrySocket = "dev.gvisor.rdma.registry-socket"
 
 	// DefaultRDMARegistrySocket is the default node-agent socket path.
 	DefaultRDMARegistrySocket = "/run/rdmaproxy/agent.sock"

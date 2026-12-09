@@ -94,7 +94,7 @@ vcluster-multitenant repo.
   matches the sandbox's own tenant (fail-closed on error/unknown). The registry
   client (`registry.go`, host-local Unix socket, `RegisterQP`/`DeregisterQP`/
   `QueryPeerTenant`), the `Policy` wiring (`SetRegistry`, platform-asserted
-  tenant), and the boot plumbing (OCI annotation `dev.gvisor.rdma/tenant` →
+  tenant), and the boot plumbing (OCI annotation `dev.gvisor.rdma.tenant` →
   `SetRegistry`) are built and **unit-tested** (same-tenant allow, cross-tenant
   deny, unknown/error fail-closed, register/deregister).
 - **create_qp QPN registration is wired:** on a successful ioctl `create_qp`, the
