@@ -116,6 +116,14 @@ type Group struct {
 	// state is the controller's classification, kept across Plan calls so a
 	// preempted sandbox stays detached until its memory is actually back.
 	state State
+
+	// preemptedPeriods counts consecutive Plan calls this sandbox looked preempted
+	// by the floor-based heuristic (resident below its floor with pages swapped). It
+	// only detaches compute once that persists (preemptPersistPeriods), so a single-
+	// period swapped spike -- e.g. a process freeing pages at exit before its VA is
+	// released, or an over-reported swapped estimate -- cannot detach a running
+	// tenant. Deliberate (demand-driven) preemption still acts immediately.
+	preemptedPeriods int
 }
 
 // Directive is the joint memory+compute action for one sandbox in a plan.
@@ -139,11 +147,57 @@ type Directive struct {
 type Controller struct {
 	mem *memsched.Manager
 	g   map[string]*Group
+
+	// swapInSlack is how far the device must be below the pressure threshold
+	// before a running sandbox with swapped pages is told to swap them back in.
+	// Without it, a sandbox squeezed under pressure is released the next quiet
+	// period, refills the device, and pushes its neighbours' pages out through the
+	// driver's own eviction until the next squeeze. Zero (the default) releases it
+	// whenever it is not being evicted that period, which the unit tests rely on.
+	swapInSlack uint64
 }
 
 // New returns a Controller for a GPU with physical bytes of memory.
 func New(physical uint64) *Controller {
 	return &Controller{mem: memsched.New(physical), g: make(map[string]*Group)}
+}
+
+// DefaultDeviceHeadroomPerContainer is the production per-container device headroom
+// reserved below physical when deciding device pressure: a context's device
+// footprint beyond the bytes a sandbox reports (CUDA context + libraries) plus a
+// report-skew buffer. Measured at ~300 MiB per context on A6000-class GPUs (nvidia-smi
+// used vs. reported resident), so the default errs a little high to make sure pressure
+// fires as tenants approach usable; it is GPU/driver-dependent, so the broker takes
+// --device-headroom-per-container to tune it per deployment.
+const DefaultDeviceHeadroomPerContainer = 320 << 20 // 320 MiB
+
+// Production convergence tuning, set by the server for real hardware (all default
+// to zero in the controller so the unit tests see exact thresholds):
+//
+//   - DefaultConvergenceBand: how far above its fair share a sandbox must be
+//     before device pressure takes from it toward that share (memsched).
+//   - DefaultCapTrimTolerance: overshoot above a sandbox's own managed cap left
+//     alone, since kernel gmem already enforces the cap (memsched step 1).
+//   - DefaultSwapInSlack: headroom below the pressure threshold required before a
+//     squeezed sandbox is released (see Controller.swapInSlack).
+const (
+	DefaultConvergenceBand  = 64 << 20  // 64 MiB
+	DefaultCapTrimTolerance = 64 << 20  // 64 MiB
+	DefaultSwapInSlack      = 256 << 20 // 256 MiB
+)
+
+// SetConvergence configures the fair-share convergence band, the step-1 cap-trim
+// tolerance and the swap-in slack. The server sets the Default* values.
+func (c *Controller) SetConvergence(band, capTrimTolerance, swapInSlack uint64) {
+	c.mem.SetConvergence(band, capTrimTolerance)
+	c.swapInSlack = swapInSlack
+}
+
+// SetDeviceHeadroomPerContainer configures the per-container device headroom used
+// when deciding device pressure. The server sets it for real hardware; it defaults
+// to zero so the scheduler's unit tests exercise exact physical thresholds.
+func (c *Controller) SetDeviceHeadroomPerContainer(bytes uint64) {
+	c.mem.SetHeadroomPerContainer(bytes)
 }
 
 // Admit adds a sandbox if its memory contract is admissible (the memsched
@@ -172,6 +226,11 @@ func (c *Controller) Remove(id string) {
 	c.mem.Remove(id)
 	delete(c.g, id)
 }
+
+// preemptPersistPeriods is how many consecutive Plan calls the floor-based
+// swapped-out signal must hold before a sandbox is detached, so a single-period
+// spike cannot stop a running tenant's compute. At ~10 reports/s this is ~0.3 s.
+const preemptPersistPeriods = 3
 
 // ReportMemory records a sandbox's reported usage (from nvproxy's MemReport):
 // pinned and managed bytes resident on the GPU, and managed bytes swapped to host.
@@ -225,17 +284,31 @@ func (c *Controller) Plan() []Directive {
 		}
 	}
 
+	// Room left below the pressure threshold, for holding back swap-in.
+	slack := c.mem.Slack()
+
 	// 3. Classify each sandbox and couple its compute to its memory.
 	out := make([]Directive, 0, len(c.g))
 	for _, g := range c.sortedGroups() {
 		d := Directive{ID: g.ID, Max: g.Max, EvictBytes: evict[g.ID]}
+		// The floor-based "swapped out" signal can spike for a single period (a
+		// process freeing pages at exit before its VA is released, or an over-
+		// reported swapped estimate), so it only counts as preemption once it has
+		// persisted. Deliberate (demand-driven) preemption below still acts at once.
+		floorSwappedOut := g.ManagedFloor > 0 && g.ManagedResident < g.ManagedFloor && g.ManagedSwapped > 0
+		if floorSwappedOut {
+			g.preemptedPeriods++
+		} else {
+			g.preemptedPeriods = 0
+		}
 		switch {
 		case preempt[g.ID]:
 			g.state = Preempted
 			d.EvictBytes = g.ManagedResident // swap its whole working set out
-		case g.ManagedFloor > 0 && g.ManagedResident < g.ManagedFloor && g.ManagedSwapped > 0:
-			// Working set was swapped out (pages on the host) — not merely a
-			// sandbox that has not yet allocated up to its floor, which runs fine.
+		case floorSwappedOut && g.preemptedPeriods >= preemptPersistPeriods:
+			// Working set has been swapped out (pages on the host) for several
+			// periods — not a sandbox that merely has not allocated up to its floor,
+			// and not a one-period spike that would falsely detach a running tenant.
 			g.state = Preempted
 		case evict[g.ID] > 0:
 			g.state = MemoryLimited
@@ -251,8 +324,12 @@ func (c *Controller) Plan() []Directive {
 		} else {
 			d.Compute = ComputeActive
 			d.Weight = g.Weight
-			if g.ManagedSwapped > 0 {
-				d.SwapIn = true // opportunistically restore while it runs
+			// Opportunistically restore swapped pages while it runs, but not while
+			// it is being squeezed, and not until the device has room for them
+			// (swapInSlack): released into pressure, it would refill the device and
+			// push its neighbours out through the driver's own eviction.
+			if g.ManagedSwapped > 0 && (c.swapInSlack == 0 || (evict[g.ID] == 0 && slack >= c.swapInSlack)) {
+				d.SwapIn = true
 			}
 		}
 		out = append(out, d)

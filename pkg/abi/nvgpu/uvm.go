@@ -61,12 +61,19 @@ const (
 	// tenant's device-resident memory cap -- per va_space, or per group when a
 	// non-zero group id is given -- and read back its resident and evicted bytes.
 	UVM_SET_GMEM_LIMIT = 82
+
+	// UVM_SET_GMEM_LIMIT_V2 (uvm_ioctl.h base 83) is UVM_SET_GMEM_LIMIT with an extra
+	// read-back field, SwappedBytes. It is a separate ioctl number, not an enlarged
+	// UVM_SET_GMEM_LIMIT, so a client built against the 48-byte struct is never overrun
+	// by the 56-byte one -- a size/version mismatch routes to the matching command.
+	UVM_SET_GMEM_LIMIT_V2 = 83
 )
 
 // UVM_SET_GMEM_LIMIT_PARAMS is the parameter block for UVM_SET_GMEM_LIMIT, the
-// gVisor-fork gmem control ioctl. Limit and Group are inputs; ResidentBytes and
-// EvictedBytes are read back, the latter a cumulative GPU->host eviction count
-// that serves as the sandbox's swapped-to-host signal.
+// gVisor-fork gmem control ioctl. Limit/Group/Floor are inputs; ResidentBytes and
+// EvictedBytes are read back, the latter a cumulative GPU->host eviction count. The
+// 56-byte V2 variant below adds SwappedBytes; this struct stays 48 bytes so an older
+// client issuing ioctl 82 is never overrun by the larger one.
 //
 // +marshal
 type UVM_SET_GMEM_LIMIT_PARAMS struct {
@@ -87,6 +94,36 @@ func (p *UVM_SET_GMEM_LIMIT_PARAMS) GetStatus() uint32 {
 
 // SetStatus implements hasStatusPtr.SetStatus.
 func (p *UVM_SET_GMEM_LIMIT_PARAMS) SetStatus(status uint32) {
+	p.RMStatus = status
+}
+
+// UVM_SET_GMEM_LIMIT_V2_PARAMS is the parameter block for UVM_SET_GMEM_LIMIT_V2: as
+// UVM_SET_GMEM_LIMIT_PARAMS plus SwappedBytes, the group's bytes CURRENTLY paged
+// GPU->host (live: incremented on eviction, decremented on fault-back and free), unlike
+// the cumulative EvictedBytes. It lets the scheduler tell a genuinely swapped-out tenant
+// from one merely holding reserved-but-untouched VA. Must stay in sync with the kernel's
+// UVM_SET_GMEM_LIMIT_V2_PARAMS layout (swappedBytes after evictedBytes, rmStatus last).
+//
+// +marshal
+type UVM_SET_GMEM_LIMIT_V2_PARAMS struct {
+	_             structs.HostLayout
+	Limit         uint64
+	Group         uint64
+	Floor         uint64
+	ResidentBytes uint64
+	EvictedBytes  uint64
+	SwappedBytes  uint64
+	RMStatus      uint32
+	Pad0          [4]byte
+}
+
+// GetStatus implements hasStatusPtr.GetStatus.
+func (p *UVM_SET_GMEM_LIMIT_V2_PARAMS) GetStatus() uint32 {
+	return p.RMStatus
+}
+
+// SetStatus implements hasStatusPtr.SetStatus.
+func (p *UVM_SET_GMEM_LIMIT_V2_PARAMS) SetStatus(status uint32) {
 	p.RMStatus = status
 }
 

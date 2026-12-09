@@ -336,14 +336,32 @@ type memAccount struct {
 	// gmem control: the host kernel's GVM gmem interface (UVM_SET_GMEM_LIMIT).
 	// gmemGroup is this sandbox's group id (set at Register); gmemCtlFD is a host
 	// UVM fd to issue the control ioctl on, -1 until a UVM device is opened.
-	// gmemResident/gmemSwapped are the kernel's reported device-resident and
-	// cumulative-evicted managed bytes, read back each period; gmemActive is set
-	// once the kernel answers, meaning it supports gmem.
+	// gmemResident/gmemEvicted/gmemSwapped are the kernel's reported device-resident,
+	// cumulative-evicted, and CURRENTLY-swapped (on host right now) managed bytes, read
+	// back each period. gmemEvicted is monotonic (a thrash-rate signal); gmemSwapped is
+	// live (decremented on fault-back and free), so it is the true on-host working set.
+	// gmemActive is set once the kernel answers, meaning it supports gmem.
 	gmemGroup    uint64
 	gmemCtlFD    int32
 	gmemResident uint64
+	gmemEvicted  uint64
 	gmemSwapped  uint64
 	gmemActive   bool
+	// gmemV2Unsupported is set once a gmem ioctl falls back from #83 to #82, i.e.
+	// the kernel does not route UVM_SET_GMEM_LIMIT_V2. Later calls then issue #82
+	// directly, so the unroutable #83 (its kernel log line is not rate-limited) is
+	// not re-probed every refresh. Guarded by mu.
+	gmemV2Unsupported bool
+
+	// managedEnforced is the managed-memory limit (bytes) currently asserted on the
+	// kernel via UVM_SET_GMEM_LIMIT. It starts at managedLimit (no squeeze) and is
+	// the value refreshGmem re-asserts each period. The scheduler's memory directives
+	// drive it BELOW managedLimit to reclaim this sandbox's VRAM (EvictBytes -> the
+	// kernel gmem evictor drains the coldest managed pages to host) and back up to
+	// managedLimit to restore it (SwapIn -> pages fault back on access). managedLimit
+	// stays the static ceiling reported to the scheduler; managedEnforced is what is
+	// enforced. See applyMemDirective.
+	managedEnforced uint64
 
 	// devVRAM is the device memory charged on each GPU, and unattributedVRAM
 	// the device memory whose GPU is unknown. Both are maintained only while
@@ -515,6 +533,10 @@ func (a *memAccount) reserveOn(ctx context.Context, kind memKind, size uint64, d
 	if !a.admitOnLocked(kind, size, dev) {
 		used, limit := a.vram+a.uvmVA, a.gpuLimit
 		first := a.noteDenialLocked()
+		// Record the blocked bytes as demand so the scheduler can preempt a lower-
+		// tier neighbour to make room. Reported and cleared each period; max rather
+		// than sum so an app retrying the same allocation does not inflate it.
+		a.demand = max(a.demand, size)
 		a.mu.Unlock()
 		if first {
 			warnDenied(ctx, kind, size, used, limit)
@@ -654,14 +676,19 @@ func (a *memAccount) contract() (pinnedCap, managedCap, managedFloor uint64) {
 func (a *memAccount) report() (pinned, managedResident, managedSwapped, demand uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	// When the kernel supports gmem its figures are authoritative: gmemResident
-	// is actual device-resident managed memory (vs. uvmVA, only the reserved
-	// upper bound), and gmemSwapped the real GPU->host eviction. Otherwise fall
-	// back to the VA reservation with nothing swapped.
+	// demand is report-and-clear: it reflects allocations blocked since the last
+	// report, so it does not latch once pressure resolves.
+	demand = a.demand
+	a.demand = 0
 	if a.gmemActive {
-		return a.vram, a.gmemResident, a.gmemSwapped, a.demand
+		// gmemResident and gmemSwapped are the kernel's EXACT device-resident and
+		// currently-on-host managed bytes (the live gmem counters). gmemSwapped is
+		// decremented on fault-back and free, so a tenant holding reserved-but-
+		// untouched VA, or one that freed memory it had once evicted, correctly reads
+		// 0 swapped and is never falsely detached. No estimate is needed.
+		return a.vram, a.gmemResident, a.gmemSwapped, demand
 	}
-	return a.vram, a.uvmVA, a.managedSwapped, a.demand
+	return a.vram, a.uvmVA, a.managedSwapped, demand
 }
 
 // setGmemCtlFD records a host UVM fd to issue the gmem control ioctl on, if none
@@ -685,34 +712,120 @@ func (a *memAccount) clearGmemCtlFD(fd int32) {
 	}
 }
 
-// refreshGmem re-asserts the sandbox's managed cap on the kernel and reads back
-// its device-resident and evicted bytes, which report() then surfaces to the
-// scheduler. No-op without a control fd, and best-effort: a kernel without gmem
-// support never sets gmemActive. The ioctl is issued without the lock held,
-// since it is a blocking host call.
+// refreshGmem re-asserts the sandbox's currently-enforced managed limit on the
+// kernel (managedEnforced, which the scheduler's directives move -- see
+// applyMemDirective) and reads back its device-resident and evicted bytes, which
+// report() then surfaces to the scheduler. No-op without a control fd, and
+// best-effort: a kernel without gmem support never sets gmemActive. The ioctl is
+// issued without the lock held, since it is a blocking host call.
 func (a *memAccount) refreshGmem() {
 	a.mu.Lock()
-	fd, group, limit, floor := a.gmemCtlFD, a.gmemGroup, a.managedLimit, a.managedFloor
+	fd, group, limit, floor := a.gmemCtlFD, a.gmemGroup, a.managedEnforced, a.managedFloor
 	a.mu.Unlock()
 	if fd < 0 {
 		return
 	}
-	params, err := setGmemLimit(fd, group, limit, floor)
+	params, err := a.gmemSet(fd, group, limit, floor)
 	if err != nil {
 		return
 	}
-	a.markGmemActive(params.ResidentBytes, params.EvictedBytes)
+	a.markGmemActive(params.ResidentBytes, params.EvictedBytes, params.SwappedBytes)
+}
+
+// gmemSet issues the gmem control ioctl on fd for this account's group, preferring
+// the V2 ioctl (#83, with swapped) but falling back to #82 on a kernel that does
+// not route #83, and remembering that fallback (gmemV2Unsupported) so later calls
+// issue #82 directly rather than re-probing the unroutable #83. The ioctl is a
+// blocking host call, issued without mu held. Best-effort: the error is returned
+// for the caller to log and ignore.
+func (a *memAccount) gmemSet(fd int32, group, limit, floor uint64) (nvgpu.UVM_SET_GMEM_LIMIT_V2_PARAMS, error) {
+	a.mu.Lock()
+	tryV2 := !a.gmemV2Unsupported
+	a.mu.Unlock()
+	params, usedV2, err := setGmemLimit(fd, group, limit, floor, tryV2)
+	if err == nil && tryV2 && !usedV2 {
+		a.mu.Lock()
+		a.gmemV2Unsupported = true
+		a.mu.Unlock()
+	}
+	return params, err
 }
 
 // markGmemActive records that the kernel answered the gmem control ioctl -- so
-// it supports gmem, which turns on managed overcommit in admitOnLocked -- and
-// stores the device-resident and evicted bytes it reported.
-func (a *memAccount) markGmemActive(resident, swapped uint64) {
+// it supports gmem, which turns on managed overcommit in admitOnLocked -- and stores
+// the device-resident, cumulative-evicted, and currently-swapped bytes it reported.
+func (a *memAccount) markGmemActive(resident, evicted, swapped uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.gmemActive = true
 	a.gmemResident = resident
+	a.gmemEvicted = evicted
 	a.gmemSwapped = swapped
+}
+
+// enforced returns the managed limit currently being enforced on the kernel and the
+// protected floor. Callers that assert the limit on a specific fd -- a newly
+// UVM_INITIALIZEd va_space enrolling into the group -- use this so the fd picks up
+// the scheduler's current squeeze, not the static cap.
+func (a *memAccount) enforced() (limit, floor uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.managedEnforced, a.managedFloor
+}
+
+// gmemMinSqueezeBytes is the smallest nonzero managed limit a squeeze may assert.
+// The kernel reads a limit of 0 as UNCAPPED (uvm_gmem_over_budget: limit > 0 &&
+// resident > limit), so a squeeze must never resolve to 0 -- that would unbound the
+// very tenant being evicted. One root chunk (the eviction granularity) is enough to
+// mean "evict everything evictable".
+const gmemMinSqueezeBytes = 2 << 20 // 2 MiB, one UVM root chunk
+
+// applyMemDirective enacts the scheduler's per-period memory directive by moving
+// managedEnforced, the managed limit asserted on the kernel. A squeeze (EvictBytes)
+// drives the limit below the sandbox's current resident so the kernel's gmem evictor
+// drains that many of its coldest managed pages to host (reclaiming VRAM for other
+// tenants); SwapIn restores the full static cap so pages fault back on access. The
+// squeeze is STICKY -- it persists across directive-free periods until an explicit
+// SwapIn -- which avoids flapping the limit (the caller only invokes this on a
+// non-empty directive, so an evict-free/swap-in-free period leaves managedEnforced as
+// is). A Detach that carries no EvictBytes likewise leaves it unchanged: a detached
+// tenant must not have its budget restored. EvictBytes takes precedence over a SwapIn
+// in the same directive, so a tenant being evicted this period stays out.
+//
+// Two invariants a squeeze must hold: it never asserts 0 (the kernel reads 0 as
+// uncapped, which would free the tenant we are evicting), and it never drops below the
+// protected floor. So an evict-everything/preemption directive drains down to the
+// floor, or one root chunk if there is no floor -- never to an unbounded tenant. Only
+// managedEnforced changes; the caller re-asserts it via refreshGmem, and managedLimit
+// (reported to the scheduler) is untouched.
+func (a *memAccount) applyMemDirective(evictBytes uint64, swapIn, detach bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ceiling, floor, resident := a.managedLimit, a.managedFloor, a.gmemResident
+	switch {
+	case evictBytes > 0:
+		var target uint64
+		if evictBytes >= resident {
+			target = floor // evict the whole working set
+		} else {
+			target = resident - evictBytes
+		}
+		if target < floor {
+			target = floor // never evict below the protected floor
+		}
+		if target < gmemMinSqueezeBytes {
+			target = gmemMinSqueezeBytes // never 0 (== uncapped); keep a minimal cap
+		}
+		if ceiling != 0 && target > ceiling {
+			target = ceiling
+		}
+		a.managedEnforced = target
+	case swapIn:
+		// Explicit restore to the full budget; ceiling == 0 (uncapped) is fine here.
+		a.managedEnforced = ceiling
+	default:
+		// Detach-only, or an otherwise no-op directive: leave the squeeze in place.
+	}
 }
 
 // fbInfoUnitBytes is the unit, in bytes, of the memory sizes reported by

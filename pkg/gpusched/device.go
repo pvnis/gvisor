@@ -169,14 +169,26 @@ func NewDeviceTable() (*DeviceTable, error) {
 	return t, nil
 }
 
-// DeviceMemory returns each GPU's physical memory in bytes, keyed by DeviceID
-// (the nvidia-smi index, matching NewDeviceTable). It is read separately from
-// the device table so the memory scheduler can be enabled without disturbing
-// device enumeration. It returns an error if nvidia-smi cannot be run.
+// DeviceMemory returns each GPU's USABLE memory in bytes, keyed by DeviceID (the
+// nvidia-smi index, matching NewDeviceTable): memory.total minus the driver/firmware
+// reserve (memory.reserved), which a tenant can never allocate. The scheduler needs
+// the budget a tenant can actually use, not the nameplate total -- on a T400 that is
+// 4096 - 372 = 3724 MiB. Counting the reserve would make the scheduler believe in
+// headroom that cannot be used, so it would never apply device pressure (the sum of
+// honest resident reports can approach usable but never the nameplate total). It is
+// read separately from the device table so the memory scheduler can be enabled
+// without disturbing device enumeration, and returns an error if nvidia-smi cannot
+// be run.
 func DeviceMemory() (map[DeviceID]uint64, error) {
-	out, err := exec.Command("nvidia-smi", "--query-gpu=index,memory.total", "--format=csv,noheader,nounits").Output()
+	out, err := exec.Command("nvidia-smi", "--query-gpu=index,memory.total,memory.reserved", "--format=csv,noheader,nounits").Output()
 	if err != nil {
-		return nil, fmt.Errorf("reading GPU memory with nvidia-smi: %w", err)
+		// nvidia-smi fails the whole query (not just one column) if memory.reserved
+		// is unknown on an older driver, so fall back to total alone (reserve
+		// treated as 0). A per-row check cannot recover from a whole-query failure.
+		out, err = exec.Command("nvidia-smi", "--query-gpu=index,memory.total", "--format=csv,noheader,nounits").Output()
+		if err != nil {
+			return nil, fmt.Errorf("reading GPU memory with nvidia-smi: %w", err)
+		}
 	}
 	mem := make(map[DeviceID]uint64)
 	sc := bufio.NewScanner(strings.NewReader(string(out)))
@@ -189,12 +201,21 @@ func DeviceMemory() (map[DeviceID]uint64, error) {
 		if err != nil {
 			continue
 		}
-		// memory.total is reported in MiB under --format=...,nounits.
-		mib, err := strconv.ParseUint(strings.TrimSpace(f[1]), 10, 64)
+		// memory.total and memory.reserved are reported in MiB under nounits.
+		total, err := strconv.ParseUint(strings.TrimSpace(f[1]), 10, 64)
 		if err != nil {
 			continue
 		}
-		mem[DeviceID(index)] = mib << 20
+		// memory.reserved is absent on older drivers; treat a missing or unparseable
+		// value as 0 reserve (fall back to the nameplate total) rather than dropping
+		// the device.
+		usable := total
+		if len(f) >= 3 {
+			if reserved, err := strconv.ParseUint(strings.TrimSpace(f[2]), 10, 64); err == nil && reserved < total {
+				usable = total - reserved
+			}
+		}
+		mem[DeviceID(index)] = usable << 20
 	}
 	return mem, nil
 }

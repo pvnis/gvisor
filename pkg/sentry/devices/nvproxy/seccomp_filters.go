@@ -84,6 +84,12 @@ func uvmIoctlFilters(enabledCaps nvconf.DriverCaps) []seccomp.SyscallRule {
 		{seccomp.EqualTo(nvgpu.UVM_INITIALIZE), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_MM_INITIALIZE), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_SET_GMEM_LIMIT), compUtil},
+		// #83 is Sentry-originated (setGmemLimit via RawSyscall, not a forwarded
+		// guest ioctl), so like UVM_TOOLS_*_PROCESS_MEMORY it is permitted for any
+		// enabled cap and declared in the test's nvproxyOnlyUVMIoctls, rather than
+		// gated through the guest ioctl table. It only ever fires on a UVM fd, which
+		// requires compute anyway.
+		{seccomp.EqualTo(nvgpu.UVM_SET_GMEM_LIMIT_V2), nvconf.ValidCapabilities},
 		{seccomp.EqualTo(nvgpu.UVM_DEINITIALIZE), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_CREATE_RANGE_GROUP), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_DESTROY_RANGE_GROUP), compUtil},

@@ -8,6 +8,7 @@ package(
 go_library(
     name = "sandbox",
     srcs = [
+        "gpucpd.go",
         "network.go",
         "network_unsafe.go",
         "no_xdp.go",
@@ -73,6 +74,7 @@ go_test(
     name = "sandbox_test",
     size = "small",
     srcs = [
+        "gpucpd_test.go",
         "network_test.go",
     ],
     library = ":sandbox",

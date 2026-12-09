@@ -50,12 +50,42 @@ func TestMemoryLimitedKeepsCompute(t *testing.T) {
 	c.ReportMemory("a", 0, 600, 0)
 	c.ReportMemory("b", 0, 600, 0) // device 1200 > 1000 -> 200 evicted above floor
 	plan := c.Plan()
-	a := find(plan, "a")
-	if a.State != MemoryLimited || a.Compute != ComputeActive || a.Weight != 100 || a.EvictBytes == 0 {
-		t.Fatalf("a: giving up cold cache should stay active, got %+v", a)
+	// Equal weights, both 100 above their 500 share: each gives 100 toward it
+	// (memsched converges to the fair split rather than taking all 200 from one).
+	for _, id := range []string{"a", "b"} {
+		d := find(plan, id)
+		if d.State != MemoryLimited || d.Compute != ComputeActive || d.Weight != 100 || d.EvictBytes != 100 {
+			t.Fatalf("%s: giving up cold cache toward its share should stay active with 100 evicted, got %+v", id, d)
+		}
 	}
-	if b := find(plan, "b"); b.State != Unlimited || b.Compute != ComputeActive {
-		t.Fatalf("b: should be untouched, got %+v", b)
+}
+
+// TestSwapInHeldBackUnderPressure: with swap-in slack, a running sandbox with
+// swapped pages is not told to restore them while it is being squeezed or while
+// the device lacks room, only once there is slack below the pressure threshold.
+func TestSwapInHeldBackUnderPressure(t *testing.T) {
+	c := New(1000)
+	c.SetConvergence(0, 0, 200)
+	c.Admit(&Group{ID: "a", Weight: 100})
+	c.Admit(&Group{ID: "b", Weight: 100})
+	c.ReportMemory("a", 0, 400, 0)
+	c.ReportMemory("b", 0, 500, 300) // swapped pages; device 900: slack 100 < 200
+	if b := find(c.Plan(), "b"); b.SwapIn || b.EvictBytes != 0 {
+		t.Fatalf("b: no room to restore into, swap-in should be held back, got %+v", b)
+	}
+	c.ReportMemory("b", 0, 650, 150) // device 1050: b being evicted
+	if b := find(c.Plan(), "b"); b.SwapIn {
+		t.Fatalf("b: being squeezed, must not be released in the same period, got %+v", b)
+	}
+	c.ReportMemory("b", 0, 300, 150) // device 700: slack 300 >= 200
+	if b := find(c.Plan(), "b"); !b.SwapIn {
+		t.Fatalf("b: room to restore into, should swap in, got %+v", b)
+	}
+	// Without slack configured, the old opportunistic behaviour is kept.
+	c.SetConvergence(0, 0, 0)
+	c.ReportMemory("b", 0, 500, 300)
+	if b := find(c.Plan(), "b"); !b.SwapIn {
+		t.Fatalf("b: slack 0 keeps opportunistic swap-in, got %+v", b)
 	}
 }
 
@@ -83,9 +113,16 @@ func TestSwappedOutBelowFloorDetaches(t *testing.T) {
 	c.Admit(&Group{ID: "a", Weight: 100, ManagedFloor: 300})
 	// Its working set is not resident (100 < floor 300), 250 on host.
 	c.ReportMemory("a", 0, 100, 250)
+	// The floor-based signal must persist before it detaches, so a one-period spike
+	// cannot stop a running tenant: not detached until it has held for the threshold.
+	for i := 0; i < preemptPersistPeriods-1; i++ {
+		if a := find(c.Plan(), "a"); a.Compute == ComputeDetached {
+			t.Fatalf("detached after %d period(s), before the persistence threshold: %+v", i+1, a)
+		}
+	}
 	a := find(c.Plan(), "a")
 	if a.State != Preempted || a.Compute != ComputeDetached || a.Weight != 0 || !a.SwapIn {
-		t.Fatalf("a with working set swapped out should detach + swap-in, got %+v", a)
+		t.Fatalf("a swapped out for %d periods should detach + swap-in, got %+v", preemptPersistPeriods, a)
 	}
 }
 
@@ -93,8 +130,13 @@ func TestRecoveryReattachesOnlyWhenResident(t *testing.T) {
 	c := New(1000)
 	c.Admit(&Group{ID: "a", Weight: 100, ManagedFloor: 300})
 	c.ReportMemory("a", 0, 100, 250) // swapped out
-	if d := find(c.Plan(), "a"); d.State != Preempted {
-		t.Fatalf("precondition: a should be preempted, got %+v", d)
+	// Hold the swapped-out signal past the persistence threshold so it detaches.
+	var d Directive
+	for i := 0; i < preemptPersistPeriods; i++ {
+		d = find(c.Plan(), "a")
+	}
+	if d.State != Preempted || d.Compute != ComputeDetached {
+		t.Fatalf("precondition: a should be preempted after %d periods, got %+v", preemptPersistPeriods, d)
 	}
 	// Still recovering: resident below floor -> stays detached.
 	c.ReportMemory("a", 0, 200, 150)

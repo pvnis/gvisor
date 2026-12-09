@@ -159,6 +159,13 @@ type Sandbox struct {
 	// ID as the first container run in the sandbox.
 	ID string `json:"id"`
 
+	// GpucpdSocket is the gpucpd registration socket (ADR-0001), or empty. It
+	// is set when the sandbox is created, so that it is saved with the root
+	// container: under CRI the sandbox is destroyed through the root (pause)
+	// container's state, which is where destroy() must find it to send the
+	// Goodbye.
+	GpucpdSocket string `json:"gpucpdSocket"`
+
 	// PodName is the name of the Kubernetes Pod (if any) that this sandbox
 	// represents. Unset if not running under containerd or Kubernetes.
 	PodName string `json:"podName"`
@@ -336,6 +343,9 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		MetricServerAddress: conf.MetricServer,
 		MountHints:          args.MountHints,
 		StartTime:           starttime.Get(),
+		// Persisted into the ROOT (pause) sandbox state so destroy() — which runs from
+		// the root container's state under k8s — can send the gpucpd Goodbye (P2a).
+		GpucpdSocket: conf.NVProxyGpucpdSocket,
 	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
@@ -541,6 +551,13 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	if conf.NVProxyGPUSchedulerSocket != "" {
 		if devices := specutils.NvidiaDeviceNames(spec, conf); len(devices) > 0 {
 			announceToGPUScheduler(conf.NVProxyGPUSchedulerSocket, s.ID, 0, devices)
+		}
+	}
+	// The same, to gpucpd. A Hello is an upsert keyed on the group, so each
+	// container of a pod announcing its GPUs adds to the sandbox's set.
+	if conf.NVProxyGpucpdSocket != "" {
+		if devices := specutils.NvidiaDeviceNames(spec, conf); len(devices) > 0 {
+			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, int(s.Pid.Load()), devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyManagedMemoryFloor, conf.NVProxyGPUWeight)
 		}
 	}
 	return nil
@@ -1437,6 +1454,14 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 	if conf.NVProxyGPUSchedulerSocket != "" {
 		announceToGPUScheduler(conf.NVProxyGPUSchedulerSocket, s.ID, cmd.Process.Pid, specutils.NvidiaDeviceNames(args.Spec, conf))
 	}
+	// And to gpucpd, if the root container holds a GPU itself, as it does under
+	// Docker or a plain `runsc run`. Under CRI the root is the pause container,
+	// which holds none, and the Hello comes from StartSubcontainer instead.
+	if conf.NVProxyGpucpdSocket != "" {
+		if devices := specutils.NvidiaDeviceNames(args.Spec, conf); len(devices) > 0 {
+			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, cmd.Process.Pid, devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyManagedMemoryFloor, conf.NVProxyGPUWeight)
+		}
+	}
 
 	return nil
 }
@@ -1588,6 +1613,12 @@ func (s *Sandbox) destroy() error {
 		if err := s.waitForStopped(); err != nil {
 			return fmt.Errorf("waiting sandbox %q stop: %w", s.ID, err)
 		}
+	}
+
+	// Tell gpucpd the tenant is gone. Best effort: a daemon that misses it
+	// still sees the group's residency fall to nothing.
+	if s.GpucpdSocket != "" {
+		goodbyeToGpucpd(s.GpucpdSocket, s.ID)
 	}
 
 	return nil

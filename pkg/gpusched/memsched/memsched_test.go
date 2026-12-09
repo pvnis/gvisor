@@ -81,18 +81,112 @@ func TestStep2LowestTierFirst(t *testing.T) {
 	}
 }
 
-func TestStep3FurthestAboveFairShare(t *testing.T) {
+func TestStep3ConvergesTowardFairShare(t *testing.T) {
 	m := New(900)
 	m.Admit(&Container{Name: "a"}) // equal tier + weight
 	m.Admit(&Container{Name: "b"})
 	report(m, "a", 0, 600)
 	report(m, "b", 0, 500) // device 1100 > 900, fair = 450 each
 	plan := m.Plan()
-	if ea, _ := evictedFrom(plan, "a"); ea != 200 { // a was furthest above
-		t.Fatalf("a (furthest above fair share) should give 200, got %d", ea)
+	// Both above their share: each gives down to it, rather than all 200 from a,
+	// which would leave a (400) below b (500) and make b the victim next period.
+	if ea, _ := evictedFrom(plan, "a"); ea != 150 {
+		t.Fatalf("a should give 150 (600 -> its 450 share), got %d (plan %+v)", ea, plan)
 	}
-	if eb, _ := evictedFrom(plan, "b"); eb != 0 {
-		t.Fatalf("b should be spared, evicted %d", eb)
+	if eb, _ := evictedFrom(plan, "b"); eb != 50 {
+		t.Fatalf("b should give 50 (500 -> its 450 share), got %d (plan %+v)", eb, plan)
+	}
+}
+
+// TestNeverBelowShareWhileAnotherAbove is the victim-flip case: the old greedy
+// rule took the whole shortfall from whoever was highest, pushing it below its
+// neighbour, so the victim alternated every period.
+func TestNeverBelowShareWhileAnotherAbove(t *testing.T) {
+	m := New(1000)
+	m.Admit(&Container{Name: "a"})
+	m.Admit(&Container{Name: "b"})
+	report(m, "a", 0, 520) // 20 above its 500 share
+	report(m, "b", 0, 900) // 400 above; device 1420, need 420
+	plan := m.Plan()
+	eb, _ := evictedFrom(plan, "b")
+	ea, _ := evictedFrom(plan, "a")
+	if eb != 400 || ea != 20 {
+		t.Fatalf("want b 400 (to its share) and a 20 (to its share), got b %d a %d (plan %+v)", eb, ea, plan)
+	}
+	// Applying it leaves both at their share, so the next period is stable.
+	report(m, "a", 0, 520-ea)
+	report(m, "b", 0, 900-eb)
+	if plan := m.Plan(); len(plan) != 0 {
+		t.Fatalf("at the fair split there should be nothing to do, got %+v", plan)
+	}
+}
+
+func TestConvergenceBandIgnoresJitter(t *testing.T) {
+	m := New(1000)
+	m.SetConvergence(64, 0)
+	m.Admit(&Container{Name: "a"})
+	m.Admit(&Container{Name: "b"})
+	report(m, "a", 0, 530) // 30 above its share: inside the band
+	report(m, "b", 0, 900) // 400 above; need 430
+	plan := m.Plan()
+	eb, _ := evictedFrom(plan, "b")
+	ea, _ := evictedFrom(plan, "a")
+	if eb < 400 || ea >= 30 {
+		t.Fatalf("b should give its 400 overshoot and a under its 30 jitter, got b %d a %d (plan %+v)", eb, ea, plan)
+	}
+	if left := m.DeviceResident() - totalEvicted(plan); left > 1000 {
+		t.Fatalf("plan should bring device to <=1000, leaves %d", left)
+	}
+}
+
+func TestWithinBandTakenProportionally(t *testing.T) {
+	m := New(1000)
+	m.SetConvergence(64, 0)
+	m.Admit(&Container{Name: "a"})
+	m.Admit(&Container{Name: "b"})
+	report(m, "a", 0, 520) // both above their 500 share, but within the band,
+	report(m, "b", 0, 530) // so (a) takes nothing; device 1050, need 50
+	plan := m.Plan()
+	ea, _ := evictedFrom(plan, "a")
+	eb, _ := evictedFrom(plan, "b")
+	if ea == 0 || eb == 0 {
+		t.Fatalf("the shortfall should be shared, not taken from one: a %d b %d (plan %+v)", ea, eb, plan)
+	}
+	if ea > eb {
+		t.Fatalf("a holds less above its floor than b, so it should give no more: a %d b %d", ea, eb)
+	}
+	if left := m.DeviceResident() - totalEvicted(plan); left > 1000 {
+		t.Fatalf("plan should bring device to <=1000, leaves %d", left)
+	}
+}
+
+func TestCapTrimTolerance(t *testing.T) {
+	m := New(1000)
+	m.SetConvergence(0, 64)
+	m.Admit(&Container{Name: "a", ManagedCap: 300})
+	report(m, "a", 0, 340) // 40 over: within tolerance
+	if plan := m.Plan(); len(plan) != 0 {
+		t.Fatalf("overshoot within tolerance should not be trimmed, got %+v", plan)
+	}
+	report(m, "a", 0, 400) // 100 over: trimmed back to the cap
+	if b, step := evictedFrom(m.Plan(), "a"); b != 100 || step != 1 {
+		t.Fatalf("want 100 at step 1, got %d at step %d", b, step)
+	}
+}
+
+func TestSlack(t *testing.T) {
+	m := New(1000)
+	m.SetHeadroomPerContainer(100)
+	m.Admit(&Container{Name: "a"})
+	m.Admit(&Container{Name: "b"}) // threshold 800
+	report(m, "a", 50, 300)
+	report(m, "b", 50, 200) // device 600
+	if got := m.Slack(); got != 200 {
+		t.Fatalf("Slack = %d, want 200", got)
+	}
+	report(m, "b", 50, 500) // device 900 > 800
+	if got := m.Slack(); got != 0 {
+		t.Fatalf("Slack over threshold = %d, want 0", got)
 	}
 }
 
