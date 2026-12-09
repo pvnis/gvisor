@@ -235,6 +235,28 @@ func (fd *uverbsFD) translateUHW(ctx context.Context, t *kernel.Task, uhw []byte
 	return nil
 }
 
+// forceStaticUAR clears the MLX5_LIB_CAP_DYN_UAR capability bit in the mlx5
+// provider's alloc-ucontext request carried in the GET_CONTEXT method's UHW_IN,
+// forcing the host kernel onto the static single-UAR path. Without this the
+// library negotiates dynamic UAR allocation (which gVisor does not proxy) and
+// every subsequent create_cq/create_qp fails EINVAL in the kernel's
+// lib_uar_dyn branch (see the MLX5_LIB_CAP_DYN_UAR comment in the ABI). The
+// original value is recorded in x so it is restored before the buffer is copied
+// back, leaving the sandbox's view of its own request unmodified. A no-op when
+// the bit is already clear or the payload is too short to contain lib_caps.
+func forceStaticUAR(uhw []byte, x *memXlat) {
+	if len(uhw) < linux.MLX5_ALLOC_UCONTEXT_MIN_LEN {
+		return
+	}
+	caps := hostarch.ByteOrder.Uint64(uhw[linux.MLX5_ALLOC_UCONTEXT_LIB_CAPS_OFF:])
+	if caps&linux.MLX5_LIB_CAP_DYN_UAR == 0 {
+		return
+	}
+	x.restores = append(x.restores, vaRestore{uhw, linux.MLX5_ALLOC_UCONTEXT_LIB_CAPS_OFF, caps})
+	hostarch.ByteOrder.PutUint64(uhw[linux.MLX5_ALLOC_UCONTEXT_LIB_CAPS_OFF:], caps&^uint64(linux.MLX5_LIB_CAP_DYN_UAR))
+	log.Debugf("rdmaproxy: cleared mlx5 lib_caps DYN_UAR on get_context (forcing static UAR)")
+}
+
 // recordObjPins retains prs under (kind, handle) so they can be released on the
 // object's destroy or on fd teardown. A pre-existing entry for the same key
 // (handle reuse after a missed destroy) is unpinned first.
@@ -323,6 +345,13 @@ func inlineAttrOut(modAttrs []byte, n int, attrID uint16) (uint32, bool) {
 func (fd *uverbsFD) translateVerbMemory(ctx context.Context, t *kernel.Task, hdr *linux.IBUverbsIoctlHdr, attrs []linux.IBUverbsAttr, ptrs []ptrAttr, x *memXlat) (verbMem, error) {
 	var vm verbMem
 	switch {
+	case hdr.ObjectID == linux.UVERBS_OBJECT_DEVICE && hdr.MethodID == linux.UVERBS_METHOD_GET_CONTEXT:
+		// ibv_open_device: the mlx5 alloc-ucontext request rides in UHW_IN. Force
+		// the static-UAR path so later create_cq/create_qp do not fail EINVAL in
+		// the kernel's lib_uar_dyn branch (gVisor does not proxy dynamic UAR).
+		if uhw := coreBuf(ptrs, linux.UVERBS_ATTR_UHW_IN); uhw != nil {
+			forceStaticUAR(uhw, x)
+		}
 	case hdr.ObjectID == linux.UVERBS_OBJECT_DEVICE && hdr.MethodID == linux.UVERBS_METHOD_INVOKE_WRITE:
 		wcmd, ok := invokeWriteCmd(attrs)
 		if !ok {

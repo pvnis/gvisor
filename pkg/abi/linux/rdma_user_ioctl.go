@@ -248,6 +248,30 @@ const (
 	MLX5_IB_CREATE_QP_SQ_BUF_ADDR_OFF = 40 // union { __aligned_u64 sq_buf_addr; ... }
 )
 
+// MLX5_LIB_CAP_DYN_UAR is a bit in the lib_caps field (enum mlx5_lib_caps,
+// mlx5-abi.h) of the mlx5 provider's alloc-ucontext request (struct
+// mlx5_ib_alloc_ucontext_req_v2), carried in the GET_CONTEXT method's UHW_IN.
+// It tells the kernel the library will allocate UAR (User Access Region) pages
+// dynamically: the kernel then allocates NO static UAR at context creation
+// (mlx5_ib_alloc_ucontext takes an early `goto uar_done`, leaving
+// bfregi.sys_pages empty) and the library must instead supply an explicit
+// uar_page_index on every create_cq/create_qp. gVisor does not proxy the
+// dynamic-UAR allocation path, so the library never obtains and never passes
+// that index, and the host kernel fails create_cq with EINVAL in the
+// `else if (context->bfregi.lib_uar_dyn)` branch of create_cq_user(). rdmaproxy
+// clears this bit in the GET_CONTEXT request to force the static single-UAR
+// path (bfregi.sys_pages[0]), whose BAR mmap the proxy already passes through.
+//
+// MLX5_ALLOC_UCONTEXT_LIB_CAPS_OFF is the byte offset of lib_caps within the
+// UHW_IN driver payload (the __aligned_u64 field at the end of the 32-byte
+// req_v2); the provider data begins at offset 0 of UHW_IN (no CORE response
+// prefix, unlike an INVOKE_WRITE CORE_IN).
+const (
+	MLX5_LIB_CAP_DYN_UAR             = 1 << 1
+	MLX5_ALLOC_UCONTEXT_LIB_CAPS_OFF = 24
+	MLX5_ALLOC_UCONTEXT_MIN_LEN      = 32
+)
+
 // ib_uverbs_qp_type values (enum ib_uverbs_qp_type). RAW_PACKET lets userspace
 // send/receive arbitrary link-layer frames and is rejected by the rdmaproxy
 // isolation policy.
