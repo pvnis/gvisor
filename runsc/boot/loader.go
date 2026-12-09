@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
+	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fdimport"
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
@@ -163,6 +164,11 @@ type containerInfo struct {
 
 	// amdproxyDevInfo holds information on amdproxy devices.
 	amdproxyDevInfo *amdproxy.DeviceInfo
+
+	// rdmaPolicy is the per-sandbox RDMA tenant-isolation control-path policy,
+	// shared by all of the container's /dev/infiniband/uverbs* devices. It is
+	// created lazily when the first uverbs device is registered.
+	rdmaPolicy *rdmaproxy.Policy
 
 	// applicationCores is the number of CPU cores gVisor reports to user
 	// applications.
@@ -1119,6 +1125,7 @@ func (l *Loader) installSeccompFilters() error {
 			NVProxyCaps:           nvproxyCaps,
 			TPUProxy:              specutils.TPUProxyEnabled(l.root.spec, l.root.conf),
 			AMDProxy:              specutils.AMDProxyEnabled(l.root.spec, l.root.conf),
+			RDMAProxy:             specutils.RDMAEnabled(l.root.spec, l.root.conf),
 			ControllerFD:          uint32(l.ctrl.srv.FD()),
 			CgoEnabled:            config.CgoEnabled,
 			PluginNetwork:         l.root.conf.Network == config.NetworkPlugin,

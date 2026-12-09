@@ -67,6 +67,7 @@ go_library(
         "//pkg/sentry/devices/amdproxy",
         "//pkg/sentry/devices/amdproxy/amdconf",
         "//pkg/sentry/devices/nvproxy",
+        "//pkg/sentry/devices/rdmaproxy",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/devices/tpuproxy",
         "//pkg/sentry/devices/tpuproxy/vfio",

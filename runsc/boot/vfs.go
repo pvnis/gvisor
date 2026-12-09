@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/devices/memdev"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/devices/ttydev"
@@ -1729,6 +1730,23 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		if info.nvproxyDevInfo.CapsIMEXChannelsDevMajor != 0 && major != info.nvproxyDevInfo.CapsIMEXChannelsDevMajor {
 			major = info.nvproxyDevInfo.CapsIMEXChannelsDevMajor
 			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
+		}
+	} else if strings.HasPrefix(devSpec.Path, "/dev/infiniband/uverbs") {
+		// RDMA verbs device: proxy it to the host so libibverbs in the sandbox
+		// can use the device, subject to the tenant-isolation policy. The
+		// host's uverbs major is dynamic but identical in the sandbox (the
+		// device plugin injects the real host major/minor), so no remapping is
+		// needed. See pkg/sentry/devices/rdmaproxy and
+		// docs/gvisor-rdma/ADR-0001 (vcluster-multitenant).
+		if specutils.RDMAEnabled(info.spec, info.conf) {
+			if info.rdmaPolicy == nil {
+				info.rdmaPolicy = rdmaproxy.NewPolicy()
+			}
+			if err := rdmaproxy.RegisterUverbsDevice(vfsObj, devSpec.Path, major, minor, info.rdmaPolicy); err != nil {
+				return fmt.Errorf("registering RDMA uverbs device %q: %w", devSpec.Path, err)
+			}
+		} else {
+			log.Warningf("rdmaproxy: creating %s but --rdmaproxy is not enabled for this sandbox; opening it will fail", devSpec.Path)
 		}
 	}
 	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)
