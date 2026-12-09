@@ -47,15 +47,18 @@ per-command schema:
    carry inline output handles), **after restoring each rewritten `Data` to its
    original guest pointer** so no sentry address ever leaks to the sandbox.
 
-**Known limitation of the `Len` heuristic (output attributes).** The
-`Len > 8 ⇒ pointer` rule is correct for *inputs* (rdma-core inlines small input
-values into `Data`), but **not** for *outputs*: an output attribute
-(`PTR_OUT`, e.g. `UVERBS_ATTR_CREATE_QP_RESP_QP_NUM`, 4 bytes) always carries a
-userspace pointer the kernel writes to, even when `Len ≤ 8`. The current
-marshaller treats those as inline and does not redirect them, so small outputs
-are mis-handled — which means `create_qp` does not yet return a correct
-`qp_num`. Fixing this needs a minimal per-`(object, method)` set of output
-attribute ids (or equivalent), and is the next correctness item (see gaps).
+**The `Len` heuristic and output attributes.** The `Len > 8 ⇒ pointer` rule is
+correct for *inputs* (rdma-core inlines small input values into `Data`), but
+**not** for *outputs*: a `PTR_OUT` attribute (e.g.
+`UVERBS_ATTR_CREATE_QP_RESP_QP_NUM`, 4 bytes) always carries a userspace pointer
+the kernel writes to, even when `Len ≤ 8`. So the marshaller consults a small
+`isOutputPtrAttr(object, method, attr)` table (sourced from the Linux 6.8 uverbs
+method specs) and redirects those too, regardless of `Len`. This makes
+`create_qp` return a correct `qp_num` (and is what lets the proxy read it back
+to register the QP). The table currently covers the ioctl verbs with small
+outputs that the RC flow uses (QP/CQ create+destroy); write()-based verbs
+(`alloc_pd`, `reg_mr`) return outputs via the write() response pointer instead.
+Extend the table for other ioctl verbs (e.g. `REG_DMABUF_MR` for GPUDirect).
 
 ### Why control-path-only isolation is sound
 
@@ -94,18 +97,23 @@ vcluster-multitenant repo.
   tenant), and the boot plumbing (OCI annotation `dev.gvisor.rdma/tenant` →
   `SetRegistry`) are built and **unit-tested** (same-tenant allow, cross-tenant
   deny, unknown/error fail-closed, register/deregister).
+- **create_qp QPN registration is wired:** on a successful ioctl `create_qp`, the
+  proxy reads `RESP_QP_NUM` (via the output-attr handling above) and calls
+  `RegisterQP`, so the node agent learns `QPN→tenant`. The per-node agent lives
+  in `manifests/midori/rdma/agent` (vcluster-multitenant repo).
 - The slice-2 **GID-subnet check + sgid pinning** remain in tree but are
   **superseded/dormant** on the flat VPC (a GID identifies a node, not a tenant);
   kept for a future per-tenant GID.
 - Boot wiring (`createDeviceFile`), seccomp filter + filter-config gate.
 
 **Known gaps (tracked; do not assume end-to-end RDMA yet):**
-- **create_qp QPN registration (slice 3 next step).** `Policy.RegisterQP`/
-  `DeregisterQP` exist and are tested, but the `ioctl.go` call site is **not yet
-  wired**: it is blocked on the output-attribute marshaller fix above (reading
-  `RESP_QP_NUM` back correctly). Until QPs are registered, a real peer query
-  fails closed — so the enforcement path is correct but not yet end-to-end
-  functional. This is the immediate next task.
+- **Per-QP deregistration on destroy** is not wired (destroy carries the object
+  handle, not the QPN, so it needs a handle→QPN map). This is hygiene only:
+  overwrite-on-create keeps the mapping correct across QPN reuse, and the agent
+  drops a sandbox's QPs on teardown. Tracked as a follow-up.
+- **Output-attr table coverage.** `isOutputPtrAttr` covers the RC-flow ioctl
+  verbs (QP/CQ create+destroy). Extend for other ioctl verbs with small outputs
+  (e.g. `REG_DMABUF_MR` for GPUDirect) as they are exercised.
 - **Node agent.** The per-node DaemonSet (in-memory `QPN→tenant` table, `node→GID`
   directory, agent↔agent query) is a separate component not in this repo; the
   sentry speaks to it over the host-local socket. See ADR-0001 Action Item 2.

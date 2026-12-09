@@ -44,10 +44,14 @@ go_library(
 go_test(
     name = "rdmaproxy_test",
     size = "small",
-    srcs = ["policy_test.go"],
+    srcs = [
+        "ioctl_test.go",
+        "policy_test.go",
+    ],
     library = ":rdmaproxy",
     deps = [
         "//pkg/abi/linux",
         "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
     ],
 )

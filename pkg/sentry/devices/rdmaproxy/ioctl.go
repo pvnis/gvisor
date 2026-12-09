@@ -31,16 +31,52 @@ const (
 	maxTotalPtrBytes = 32 << 20 // 32 MiB of pointer data per ioctl
 )
 
-// ptrAttr records a pointer-typed attribute (Len > 8) that was redirected from
-// a guest userspace address to a sentry buffer for the duration of the host
-// ioctl.
+// ptrAttr records a pointer-typed attribute that was redirected from a guest
+// userspace address to a sentry buffer for the duration of the host ioctl —
+// either an input/output pointer with Len > 8, or a small (Len <= 8) output
+// pointer (see isOutputPtrAttr).
 type ptrAttr struct {
+	// attrID is the attribute id (IBUverbsAttr.AttrID), used to locate a
+	// specific output (e.g. the created QP number) after the call.
+	attrID uint16
 	// off is the byte offset of this attribute within the attrs region.
 	off int
 	// userAddr is the original guest pointer (IBUverbsAttr.Data).
 	userAddr uint64
 	// buf is the sentry-owned copy of the pointed-to data.
 	buf []byte
+}
+
+// isOutputPtrAttr reports whether (objectID, methodID, attrID) is a
+// UVERBS_ATTR_PTR_OUT attribute: a userspace pointer the kernel writes to, even
+// when its Len is <= 8. Such attributes must be redirected to a sentry buffer
+// (and copied back) rather than treated as an inline value — the Len<=8⇒inline
+// heuristic alone mis-handles them. Sourced from the Linux 6.8 uverbs method
+// specs (drivers/infiniband/core/uverbs_std_types_*.c).
+//
+// Only verbs that rdma-core issues over the ioctl interface need entries here;
+// write()-based verbs (alloc_pd, reg_mr, ...) return their outputs through the
+// write() response pointer handled in uverbs_fd.go. Extend as more ioctl verbs
+// with small outputs are exercised (e.g. REG_DMABUF_MR for GPUDirect).
+func isOutputPtrAttr(objectID, methodID, attrID uint16) bool {
+	switch objectID {
+	case linux.UVERBS_OBJECT_QP:
+		switch methodID {
+		case linux.UVERBS_METHOD_QP_CREATE:
+			return attrID == linux.UVERBS_ATTR_CREATE_QP_RESP_QP_NUM ||
+				attrID == linux.UVERBS_ATTR_CREATE_QP_RESP_CAP
+		case linux.UVERBS_METHOD_QP_DESTROY:
+			return attrID == linux.UVERBS_ATTR_DESTROY_QP_RESP
+		}
+	case linux.UVERBS_OBJECT_CQ:
+		switch methodID {
+		case linux.UVERBS_METHOD_CQ_CREATE:
+			return attrID == linux.UVERBS_ATTR_CREATE_CQ_RESP_CQE
+		case linux.UVERBS_METHOD_CQ_DESTROY:
+			return attrID == linux.UVERBS_ATTR_DESTROY_CQ_RESP
+		}
+	}
+	return false
 }
 
 // verbsIoctl forwards a single RDMA_VERBS_IOCTL from the sandbox to the host.
@@ -101,7 +137,10 @@ func (fd *uverbsFD) verbsIoctl(ctx context.Context, t *kernel.Task, argPtr hosta
 	var totalPtr int
 	for i := 0; i < n; i++ {
 		a := &attrs[i]
-		if linux.IBUverbsAttrPtrIsInline(a.Len) {
+		// An inline attribute (Len <= 8) carries its value in Data — unless it
+		// is a small output pointer, which must still be redirected so the
+		// kernel writes into a sentry buffer rather than a guest address.
+		if linux.IBUverbsAttrPtrIsInline(a.Len) && !isOutputPtrAttr(hdr.ObjectID, hdr.MethodID, a.AttrID) {
 			continue
 		}
 		if int(a.Len) > maxAttrLen {
@@ -117,7 +156,7 @@ func (fd *uverbsFD) verbsIoctl(ctx context.Context, t *kernel.Task, argPtr hosta
 		if _, err := t.CopyInBytes(hostarch.Addr(a.Data), buf); err != nil {
 			return 0, err
 		}
-		ptrs = append(ptrs, ptrAttr{off: off, userAddr: a.Data, buf: buf})
+		ptrs = append(ptrs, ptrAttr{attrID: a.AttrID, off: off, userAddr: a.Data, buf: buf})
 		a.Data = bufPtrValue(buf)
 		a.MarshalBytes(attrsBytes[off:])
 	}
@@ -156,17 +195,31 @@ func (fd *uverbsFD) verbsIoctl(ctx context.Context, t *kernel.Task, argPtr hosta
 		}
 	}
 
-	// TODO(rdmaproxy, slice 3): register/deregister the QP with the node agent
-	// here so peers can resolve its tenant at connection setup (ADR-0001). On a
-	// successful UVERBS_OBJECT_QP/CREATE, read UVERBS_ATTR_CREATE_QP_RESP_QP_NUM
-	// and call fd.device.policy.RegisterQP(qpn); on .../DESTROY, map
-	// UVERBS_ATTR_DESTROY_QP_HANDLE→qpn and call DeregisterQP. Policy.RegisterQP/
-	// DeregisterQP and the registry client are built and unit-tested; this call
-	// site is BLOCKED on a prerequisite marshaller fix: RESP_QP_NUM is a 4-byte
-	// PTR_OUT attribute, and the current len<=8⇒inline heuristic mis-handles
-	// small output pointers (it does not redirect them to a sentry buffer), so
-	// the QPN cannot yet be read back correctly. Fixing output-attr handling
-	// (which also makes create_qp itself return a correct qp_num to the sandbox)
-	// is the next step; see README "Known gaps".
+	// Register a newly-created QP with the node agent so peers can resolve its
+	// tenant at connection setup (ADR-0001). RESP_QP_NUM is a PTR_OUT attribute
+	// redirected above, so its sentry buffer now holds the kernel-assigned QPN.
+	if fd.device.policy != nil && hdr.ObjectID == linux.UVERBS_OBJECT_QP && hdr.MethodID == linux.UVERBS_METHOD_QP_CREATE {
+		if qpn, ok := outU32(ptrs, linux.UVERBS_ATTR_CREATE_QP_RESP_QP_NUM); ok {
+			fd.device.policy.RegisterQP(qpn)
+		} else {
+			log.Warningf("rdmaproxy: create_qp succeeded but RESP_QP_NUM not returned; QP left unregistered (peers will fail closed to it)")
+		}
+	}
+	// NOTE: per-QP deregistration on UVERBS_OBJECT_QP/DESTROY needs a
+	// handle→QPN map (destroy carries the object handle, not the QPN); it is
+	// hygiene only — overwrite-on-create keeps the mapping correct across QPN
+	// reuse, and the agent drops a sandbox's QPs on teardown. Tracked as a
+	// follow-up; not required for correctness of the isolation check.
 	return ret, nil
+}
+
+// outU32 returns the uint32 the kernel wrote into the redirected output
+// attribute attrID, if present.
+func outU32(ptrs []ptrAttr, attrID uint16) (uint32, bool) {
+	for _, p := range ptrs {
+		if p.attrID == attrID && len(p.buf) >= 4 {
+			return hostarch.ByteOrder.Uint32(p.buf[:4]), true
+		}
+	}
+	return 0, false
 }

@@ -158,14 +158,28 @@ const (
 // the Linux 6.8 UAPI headers). These are core-namespace ids (ns 0), so the wire
 // attr_id equals the bare enum value.
 const (
-	UVERBS_ATTR_CREATE_QP_HANDLE      = 0  // output: new QP object handle
-	UVERBS_ATTR_CREATE_QP_TYPE        = 9  // input: ib_uverbs_qp_type
-	UVERBS_ATTR_CREATE_QP_RESP_QP_NUM = 14 // output: assigned QP number
+	UVERBS_ATTR_CREATE_QP_HANDLE      = 0  // output: new QP object handle (IDR)
+	UVERBS_ATTR_CREATE_QP_TYPE        = 9  // input: ib_uverbs_qp_type (CONST_IN)
+	UVERBS_ATTR_CREATE_QP_RESP_CAP    = 13 // output: ib_uverbs_qp_cap (PTR_OUT)
+	UVERBS_ATTR_CREATE_QP_RESP_QP_NUM = 14 // output: assigned QP number (PTR_OUT)
 )
 
-// UVERBS_ATTR_DESTROY_QP_HANDLE is the input object-handle attribute on the
-// UVERBS_OBJECT_QP/DESTROY method (enum uverbs_attrs_destroy_qp_cmd_attr_ids).
-const UVERBS_ATTR_DESTROY_QP_HANDLE = 0
+// Attribute ids on UVERBS_OBJECT_QP/DESTROY (enum
+// uverbs_attrs_destroy_qp_cmd_attr_ids).
+const (
+	UVERBS_ATTR_DESTROY_QP_HANDLE = 0 // input object handle (IDR)
+	UVERBS_ATTR_DESTROY_QP_RESP   = 1 // output: ib_uverbs_destroy_qp_resp (PTR_OUT)
+)
+
+// Methods on UVERBS_OBJECT_CQ (enum uverbs_methods_cq) and the PTR_OUT
+// attributes that carry their outputs (uverbs_std_types_cq.c, 6.8).
+const (
+	UVERBS_METHOD_CQ_CREATE  = 0
+	UVERBS_METHOD_CQ_DESTROY = 1
+
+	UVERBS_ATTR_CREATE_CQ_RESP_CQE = 6 // output: resize/actual cqe (PTR_OUT)
+	UVERBS_ATTR_DESTROY_CQ_RESP    = 1 // output: ib_uverbs_destroy_cq_resp (PTR_OUT)
+)
 
 // ib_uverbs_qp_type values (enum ib_uverbs_qp_type). RAW_PACKET lets userspace
 // send/receive arbitrary link-layer frames and is rejected by the rdmaproxy
