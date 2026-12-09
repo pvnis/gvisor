@@ -1741,6 +1741,18 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		if specutils.RDMAEnabled(info.spec, info.conf) {
 			if info.rdmaPolicy == nil {
 				info.rdmaPolicy = rdmaproxy.NewPolicy()
+				// Activate connection-setup tenant isolation when the platform
+				// has asserted a tenant identity (ADR-0001 Action Item 2). The
+				// tenant label is from the OCI annotation (platform-set, not
+				// tenant-set); the registry client reaches the per-node agent
+				// over a host-local socket.
+				if tenant := specutils.RDMATenant(info.spec); tenant != "" {
+					sock := specutils.RDMARegistrySocket(info.spec)
+					info.rdmaPolicy.SetRegistry(tenant, rdmaproxy.NewSocketRegistryClient(sock))
+					log.Infof("rdmaproxy: connection-setup isolation active for tenant %q via node-agent socket %s", tenant, sock)
+				} else {
+					log.Infof("rdmaproxy: no %q annotation; RDMA connection-setup isolation inactive (single-tenant passthrough)", "dev.gvisor.rdma/tenant")
+				}
 			}
 			if err := rdmaproxy.RegisterUverbsDevice(vfsObj, devSpec.Path, major, minor, info.rdmaPolicy); err != nil {
 				return fmt.Errorf("registering RDMA uverbs device %q: %w", devSpec.Path, err)

@@ -96,3 +96,111 @@ func TestCheckModifyQP(t *testing.T) {
 		}
 	})
 }
+
+// fakeRegistry is an in-process RegistryClient for exercising the peer-tenant
+// admission logic without a node agent.
+type fakeRegistry struct {
+	tenants map[uint32]string
+	err     error
+}
+
+func (f *fakeRegistry) Register(qpn uint32, tenant string) error {
+	if f.err != nil {
+		return f.err
+	}
+	if f.tenants == nil {
+		f.tenants = map[uint32]string{}
+	}
+	f.tenants[qpn] = tenant
+	return nil
+}
+
+func (f *fakeRegistry) Deregister(qpn uint32) error {
+	if f.err != nil {
+		return f.err
+	}
+	delete(f.tenants, qpn)
+	return nil
+}
+
+func (f *fakeRegistry) QueryPeerTenant(dgid []byte, qpn uint32) (string, bool, error) {
+	if f.err != nil {
+		return "", false, f.err
+	}
+	tnt, ok := f.tenants[qpn]
+	return tnt, ok, nil
+}
+
+// modifyQPBodyPeer builds a MODIFY_QP body for the peer-tenant path: the RTR
+// transition carrying the remote GID and remote QP number.
+func modifyQPBodyPeer(attrMask uint32, dgid [16]uint8, destQPN uint32) []byte {
+	m := linux.IBUverbsModifyQP{AttrMask: attrMask, DestQpNum: destQPN}
+	m.Dest.Dgid = dgid
+	buf := make([]byte, linux.SizeofIBUverbsModifyQP)
+	m.MarshalBytes(buf)
+	return buf
+}
+
+func TestCheckModifyQPPeerTenant(t *testing.T) {
+	dgid := [16]uint8{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	const peerQPN = 42
+	newPolicy := func(reg RegistryClient) *Policy {
+		p := NewPolicy()
+		p.SetRegistry("tenant-a", reg)
+		return p
+	}
+
+	t.Run("same-tenant peer allowed", func(t *testing.T) {
+		p := newPolicy(&fakeRegistry{tenants: map[uint32]string{peerQPN: "tenant-a"}})
+		body := modifyQPBodyPeer(linux.IB_QP_AV_MASK, dgid, peerQPN)
+		if err := p.checkModifyQP(body); err != nil {
+			t.Fatalf("same-tenant RTR refused: %v", err)
+		}
+	})
+
+	t.Run("cross-tenant peer refused", func(t *testing.T) {
+		p := newPolicy(&fakeRegistry{tenants: map[uint32]string{peerQPN: "tenant-b"}})
+		body := modifyQPBodyPeer(linux.IB_QP_AV_MASK, dgid, peerQPN)
+		if err := p.checkModifyQP(body); !linuxerr.Equals(linuxerr.EPERM, err) {
+			t.Fatalf("expected EPERM for cross-tenant peer, got %v", err)
+		}
+	})
+
+	t.Run("unknown peer refused (fail-closed)", func(t *testing.T) {
+		p := newPolicy(&fakeRegistry{tenants: map[uint32]string{}})
+		body := modifyQPBodyPeer(linux.IB_QP_AV_MASK, dgid, peerQPN)
+		if err := p.checkModifyQP(body); !linuxerr.Equals(linuxerr.EPERM, err) {
+			t.Fatalf("expected EPERM for unknown peer, got %v", err)
+		}
+	})
+
+	t.Run("registry error fails closed", func(t *testing.T) {
+		p := newPolicy(&fakeRegistry{err: linuxerr.EIO})
+		body := modifyQPBodyPeer(linux.IB_QP_AV_MASK, dgid, peerQPN)
+		if err := p.checkModifyQP(body); !linuxerr.Equals(linuxerr.EPERM, err) {
+			t.Fatalf("expected EPERM on registry error, got %v", err)
+		}
+	})
+
+	t.Run("non-AV transition skips the query", func(t *testing.T) {
+		// A registry that errors on any query; a non-AV modify must not touch it.
+		p := newPolicy(&fakeRegistry{err: linuxerr.EIO})
+		body := modifyQPBodyPeer(0 /* no IB_QP_AV */, dgid, peerQPN)
+		if err := p.checkModifyQP(body); err != nil {
+			t.Fatalf("non-AV transition hit the registry: %v", err)
+		}
+	})
+
+	t.Run("register and deregister", func(t *testing.T) {
+		reg := &fakeRegistry{}
+		p := newPolicy(reg)
+		p.RegisterQP(7)
+		if reg.tenants[7] != "tenant-a" {
+			t.Fatalf("RegisterQP did not record tenant: %v", reg.tenants)
+		}
+		p.DeregisterQP(7)
+		if _, ok := reg.tenants[7]; ok {
+			t.Errorf("DeregisterQP left a stale mapping: %v", reg.tenants)
+		}
+	})
+}

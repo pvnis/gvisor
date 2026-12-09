@@ -35,22 +35,24 @@ import (
 //
 // +stateify savable
 type Policy struct {
-	// allowedGIDSubnets, when non-empty, restricts the remote GIDs a QP may be
-	// connected to (RTR, modify_qp with IB_QP_AV) to GIDs having one of these
-	// byte prefixes. GID/VLAN is the per-tenant label (ADR-0001): a tenant's QP
-	// may only reach remote endpoints in its own tenant's subnet. Empty = no
-	// remote-GID restriction (enforcement inactive).
-	//
-	// TODO(rdmaproxy): plumb the tenant's GID subnet(s) from the pod spec /
-	// device assignment (ADR-0001 Action Item 2). Until then this is empty and
-	// the rule is a no-op passthrough; the logic and hook are live and tested.
-	allowedGIDSubnets [][]byte
+	// tenant is this sandbox's tenant identity, platform-asserted via the runsc
+	// OCI annotation (not tenant-settable). When set together with registry, the
+	// connection-setup admission check is active. Empty = no peer-tenant check.
+	tenant string
 
-	// tenantGIDIndex, when >= 0, is the source GID index the sandbox is pinned
-	// to: on modify_qp with IB_QP_AV the sgid_index is overwritten with this
-	// value, so a tenant cannot source traffic from another tenant's GID. -1 =
-	// unset (no pinning).
-	tenantGIDIndex int
+	// registry resolves a remote QP's tenant at connection setup (the per-node
+	// agent, ADR-0001 "Peer-tenant resolution"). nil = peer-tenant check
+	// inactive (single-tenant / unconfigured passthrough).
+	registry RegistryClient `state:"nosave"`
+
+	// allowedGIDSubnets / tenantGIDIndex are the slice-2 GID primitives. On the
+	// current flat VPC (one GID subnet, ~one GID per node) a GID identifies a
+	// node, not a tenant, so these cannot separate tenants and are SUPERSEDED by
+	// the peer-tenant check above (ADR-0001 decision 2026-12-09). They are kept
+	// dormant (both unset by default) and become meaningful again only under a
+	// future per-tenant GID/VLAN; they are not the enforcement path.
+	allowedGIDSubnets [][]byte
+	tenantGIDIndex    int
 
 	// maxMRs caps the number of memory regions registered by this sandbox. 0
 	// means unlimited. Bounds rkey-spray and registration DoS.
@@ -77,21 +79,76 @@ func NewPolicy() *Policy {
 	}
 }
 
-// SetTenantGID configures per-tenant GID isolation: the source GID index the
-// sandbox is pinned to (gidIndex, or -1 to leave unpinned) and the set of
-// remote-GID byte prefixes the sandbox may connect to (subnets, or nil for no
-// restriction). Intended to be called from the boot wiring once the tenant's
-// GID/VLAN assignment is plumbed (ADR-0001 Action Item 2).
+// SetRegistry activates connection-setup tenant isolation: tenant is this
+// sandbox's platform-asserted identity and client resolves remote QPs' tenants
+// at RTR. Both must be non-empty/non-nil to enable the check. Called from the
+// boot wiring (ADR-0001 Action Item 2).
+func (p *Policy) SetRegistry(tenant string, client RegistryClient) {
+	p.tenant = tenant
+	p.registry = client
+}
+
+// peerCheckEnabled reports whether the connection-setup same-tenant check is
+// active. When false (single-tenant / unconfigured), checkModifyQP is a
+// passthrough and modify_qp forwarding is never broken by this policy.
+func (p *Policy) peerCheckEnabled() bool {
+	return p.registry != nil && p.tenant != ""
+}
+
+// SetTenantGID configures the SUPERSEDED GID primitives (see the struct
+// comment). Retained for a future per-tenant GID/VLAN; not the enforcement path
+// on the current flat VPC.
 func (p *Policy) SetTenantGID(gidIndex int, subnets [][]byte) {
 	p.tenantGIDIndex = gidIndex
 	p.allowedGIDSubnets = subnets
 }
 
-// gidEnforcementEnabled reports whether any GID isolation is configured. When
-// false, checkModifyQP is a pure passthrough (it does not even parse the
-// command), so forwarding modify_qp is never broken by this policy.
 func (p *Policy) gidEnforcementEnabled() bool {
 	return p.tenantGIDIndex >= 0 || len(p.allowedGIDSubnets) > 0
+}
+
+// RegisterQP records that a newly-created QP belongs to this sandbox's tenant,
+// so remote peers can resolve it at connection setup. Best-effort: on failure
+// it logs and returns nil — the QP is usable locally but, being unregistered,
+// peers resolving it will fail closed (no security hole, loud availability
+// degradation). No-op when the peer check is inactive.
+func (p *Policy) RegisterQP(qpn uint32) {
+	if !p.peerCheckEnabled() {
+		return
+	}
+	if err := p.registry.Register(qpn, p.tenant); err != nil {
+		log.Warningf("rdmaproxy: failed to register QP %d for tenant %q: %v (peers will fail closed to it)", qpn, p.tenant, err)
+	}
+}
+
+// DeregisterQP removes a destroyed QP's mapping (best-effort cleanup; the agent
+// also drops a sandbox's QPs on teardown). No-op when the peer check is inactive.
+func (p *Policy) DeregisterQP(qpn uint32) {
+	if !p.peerCheckEnabled() {
+		return
+	}
+	if err := p.registry.Deregister(qpn); err != nil {
+		log.Warningf("rdmaproxy: failed to deregister QP %d: %v", qpn, err)
+	}
+}
+
+// checkPeerTenant admits a connection only to a remote QP of the same tenant.
+// Fail-closed: any resolution error or unknown peer is a refusal (EPERM).
+func (p *Policy) checkPeerTenant(dgid []byte, peerQPN uint32) error {
+	peerTenant, found, err := p.registry.QueryPeerTenant(dgid, peerQPN)
+	if err != nil {
+		log.Warningf("rdmaproxy: refusing modify_qp→RTR: peer-tenant lookup failed (gid=%x qpn=%d): %v", dgid, peerQPN, err)
+		return linuxerr.EPERM
+	}
+	if !found {
+		log.Warningf("rdmaproxy: refusing modify_qp→RTR to unknown peer (gid=%x qpn=%d)", dgid, peerQPN)
+		return linuxerr.EPERM
+	}
+	if peerTenant != p.tenant {
+		log.Warningf("rdmaproxy: refusing cross-tenant modify_qp→RTR: own=%q peer=%q (gid=%x qpn=%d)", p.tenant, peerTenant, dgid, peerQPN)
+		return linuxerr.EPERM
+	}
+	return nil
 }
 
 // checkVerb applies the isolation policy to one RDMA_VERBS_IOCTL. It returns a
@@ -165,22 +222,23 @@ func (p *Policy) checkMRCreate(hdr *linux.IBUverbsIoctlHdr) error {
 	return nil
 }
 
-// checkModifyQP enforces the tenant-isolation rules on the body of a legacy
-// MODIFY_QP write() command (the bytes after the command header). body may be
-// mutated in place to pin the source GID index.
+// checkModifyQP is the control-path admission point for connection
+// establishment (ADR-0001). It operates on the body of a legacy MODIFY_QP
+// write() command (the bytes after the command header); body may be mutated in
+// place by the (dormant) GID pinning.
 //
-// This is the control-path admission point for connection establishment
-// (ADR-0001): the RTR transition carries the address vector with the remote GID
-// (dgid) and the source GID index (sgid_index). We refuse a remote GID outside
-// the tenant's subnet, and pin the source GID index to the tenant's, so a QP
-// can only ever be connected within its tenant. Because a reliable-connected
-// QP's data path can only reach the peer and PD fixed here, this is sufficient
-// to confine the (sentry-bypassing) data path to the tenant.
+// The RTR transition (IB_QP_AV set) burns the peer identity into the QP's
+// hardware context: the remote GID (dgid → remote node) and the remote QP
+// number (dest_qp_num). The primary control resolves that peer's tenant via the
+// node agent and refuses the transition unless it matches this sandbox's tenant
+// — so an RC/UC QP (and hence its sentry-bypassing data path) can only ever be
+// connected within its tenant. Enforced identically on the initiator and the
+// acceptor, so neither a cross-tenant connect nor a cross-tenant accept forms.
 //
-// When no GID isolation is configured it is a pure passthrough (returns nil
-// without parsing), so it never breaks modify_qp forwarding.
+// When neither the peer check nor the (superseded) GID primitives are
+// configured, it is a pure passthrough, so it never breaks modify_qp forwarding.
 func (p *Policy) checkModifyQP(body []byte) error {
-	if !p.gidEnforcementEnabled() {
+	if !p.peerCheckEnabled() && !p.gidEnforcementEnabled() {
 		return nil
 	}
 	if len(body) < linux.SizeofIBUverbsModifyQP {
@@ -189,18 +247,29 @@ func (p *Policy) checkModifyQP(body []byte) error {
 	}
 	var m linux.IBUverbsModifyQP
 	m.UnmarshalBytes(body)
-	// Only the transition that sets the address vector carries a GID.
+	// Only the RTR transition of a connected (RC/UC) QP sets the address vector
+	// and remote QPN; nothing to admit otherwise.
 	if m.AttrMask&linux.IB_QP_AV_MASK == 0 {
 		return nil
 	}
-	if len(p.allowedGIDSubnets) > 0 && !gidInSubnets(m.Dest.Dgid[:], p.allowedGIDSubnets) {
-		log.Warningf("rdmaproxy: refusing modify_qp to out-of-tenant remote GID %x", m.Dest.Dgid)
-		return linuxerr.EPERM
+
+	// Primary control: same-tenant admission at connection setup.
+	if p.peerCheckEnabled() {
+		if err := p.checkPeerTenant(m.Dest.Dgid[:], m.DestQpNum); err != nil {
+			return err
+		}
 	}
-	if p.tenantGIDIndex >= 0 && int(m.Dest.SgidIndex) != p.tenantGIDIndex {
-		// Pin the source GID index to the tenant's, in place.
-		m.Dest.SgidIndex = uint8(p.tenantGIDIndex)
-		m.MarshalBytes(body)
+
+	// Superseded GID primitives — dormant unless a per-tenant GID is configured.
+	if p.gidEnforcementEnabled() {
+		if len(p.allowedGIDSubnets) > 0 && !gidInSubnets(m.Dest.Dgid[:], p.allowedGIDSubnets) {
+			log.Warningf("rdmaproxy: refusing modify_qp to out-of-tenant remote GID %x", m.Dest.Dgid)
+			return linuxerr.EPERM
+		}
+		if p.tenantGIDIndex >= 0 && int(m.Dest.SgidIndex) != p.tenantGIDIndex {
+			m.Dest.SgidIndex = uint8(p.tenantGIDIndex)
+			m.MarshalBytes(body)
+		}
 	}
 	return nil
 }

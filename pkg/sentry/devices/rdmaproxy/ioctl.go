@@ -155,5 +155,18 @@ func (fd *uverbsFD) verbsIoctl(ctx context.Context, t *kernel.Task, argPtr hosta
 			return 0, err
 		}
 	}
+
+	// TODO(rdmaproxy, slice 3): register/deregister the QP with the node agent
+	// here so peers can resolve its tenant at connection setup (ADR-0001). On a
+	// successful UVERBS_OBJECT_QP/CREATE, read UVERBS_ATTR_CREATE_QP_RESP_QP_NUM
+	// and call fd.device.policy.RegisterQP(qpn); on .../DESTROY, map
+	// UVERBS_ATTR_DESTROY_QP_HANDLE→qpn and call DeregisterQP. Policy.RegisterQP/
+	// DeregisterQP and the registry client are built and unit-tested; this call
+	// site is BLOCKED on a prerequisite marshaller fix: RESP_QP_NUM is a 4-byte
+	// PTR_OUT attribute, and the current len<=8⇒inline heuristic mis-handles
+	// small output pointers (it does not redirect them to a sentry buffer), so
+	// the QPN cannot yet be read back correctly. Fixing output-attr handling
+	// (which also makes create_qp itself return a correct qp_num to the sandbox)
+	// is the next step; see README "Known gaps".
 	return ret, nil
 }

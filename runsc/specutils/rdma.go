@@ -48,6 +48,35 @@ func RDMAEnabled(spec *specs.Spec, conf *config.Config) bool {
 	return conf.RDMAProxy && specHasUverbsDevice(spec)
 }
 
+const (
+	// annotationRDMATenant carries the sandbox's tenant identity for RDMA
+	// connection-setup isolation. It MUST be set by the platform (not by the
+	// tenant) — it is the authority the rdmaproxy peer-tenant check trusts.
+	annotationRDMATenant = "dev.gvisor.rdma/tenant"
+
+	// annotationRDMARegistrySocket optionally overrides the host-local path of
+	// the node agent socket the rdmaproxy registry client connects to.
+	annotationRDMARegistrySocket = "dev.gvisor.rdma/registry-socket"
+
+	// DefaultRDMARegistrySocket is the default node-agent socket path.
+	DefaultRDMARegistrySocket = "/run/rdmaproxy/agent.sock"
+)
+
+// RDMATenant returns the platform-asserted tenant identity for the sandbox, or
+// "" if unset (single-tenant / connection-setup isolation inactive).
+func RDMATenant(spec *specs.Spec) string {
+	return spec.Annotations[annotationRDMATenant]
+}
+
+// RDMARegistrySocket returns the host-local node-agent socket path the registry
+// client connects to (annotation override, else the default).
+func RDMARegistrySocket(spec *specs.Spec) string {
+	if s := spec.Annotations[annotationRDMARegistrySocket]; s != "" {
+		return s
+	}
+	return DefaultRDMARegistrySocket
+}
+
 // specHasUverbsDevice reports whether the spec lists any
 // /dev/infiniband/uverbs* device.
 func specHasUverbsDevice(spec *specs.Spec) bool {

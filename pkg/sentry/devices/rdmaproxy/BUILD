@@ -11,6 +11,7 @@ go_library(
         "ioctl_unsafe.go",
         "policy.go",
         "rdmaproxy.go",
+        "registry.go",
         "seccomp_filters.go",
         "uverbs_fd.go",
         "uverbs_fd_mmap.go",

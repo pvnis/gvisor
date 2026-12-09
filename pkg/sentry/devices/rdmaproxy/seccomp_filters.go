@@ -42,8 +42,25 @@ func Filters() seccomp.SyscallRules {
 			seccomp.EqualTo(linux.RDMA_VERBS_IOCTL),
 		},
 		// Forward the legacy write()-based verbs command interface (modify_qp,
-		// etc.) to the host uverbs fd.
+		// etc.) to the host uverbs fd; and the registry-client round-trip over
+		// the host-local Unix socket to the node agent (write request).
 		unix.SYS_WRITE: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+		},
+		// Registry client: connect to and converse with the node agent over a
+		// host-local AF_UNIX stream socket (ADR-0001 peer-tenant resolution).
+		unix.SYS_SOCKET: seccomp.PerArg{
+			seccomp.EqualTo(unix.AF_UNIX),
+			seccomp.EqualTo(unix.SOCK_STREAM),
+			seccomp.EqualTo(0),
+		},
+		unix.SYS_CONNECT: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+		},
+		unix.SYS_READ: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+		},
+		unix.SYS_CLOSE: seccomp.PerArg{
 			seccomp.NonNegativeFD{},
 		},
 		// Map the doorbell/BAR/CQ/QP buffer pages of the host uverbs fd.

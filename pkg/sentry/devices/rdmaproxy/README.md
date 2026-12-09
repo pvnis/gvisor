@@ -34,7 +34,7 @@ verbs interface is a single self-describing ioctl: a fixed
 `ib_uverbs_ioctl_hdr` followed by `NumAttrs` `ib_uverbs_attr` entries, each of
 which declares its own length. The kernel's rule is simply: an attribute whose
 `Len > sizeof(Data)` (8 bytes) carries a userspace pointer to `Len` bytes;
-otherwise the value is inline in `Data`. So we can forward *any* verb without a
+otherwise the value is inline in `Data`. So we can forward *most* verbs without a
 per-command schema:
 
 1. copy in the header and attribute array from the sandbox;
@@ -46,6 +46,16 @@ per-command schema:
 5. on success, copy back the pointer buffers and the attribute array (which may
    carry inline output handles), **after restoring each rewritten `Data` to its
    original guest pointer** so no sentry address ever leaks to the sandbox.
+
+**Known limitation of the `Len` heuristic (output attributes).** The
+`Len > 8 ⇒ pointer` rule is correct for *inputs* (rdma-core inlines small input
+values into `Data`), but **not** for *outputs*: an output attribute
+(`PTR_OUT`, e.g. `UVERBS_ATTR_CREATE_QP_RESP_QP_NUM`, 4 bytes) always carries a
+userspace pointer the kernel writes to, even when `Len ≤ 8`. The current
+marshaller treats those as inline and does not redirect them, so small outputs
+are mis-handled — which means `create_qp` does not yet return a correct
+`qp_num`. Fixing this needs a minimal per-`(object, method)` set of output
+attribute ids (or equivalent), and is the next correctness item (see gaps).
 
 ### Why control-path-only isolation is sound
 
@@ -74,28 +84,43 @@ vcluster-multitenant repo.
   convention) is redirected to a sentry buffer and copied back.
 - Policy hooks: reject `RAW_PACKET` QP creation and flow-steering objects;
   per-sandbox MR cap; a default-deny (object, method) allowlist (audit-only by
-  default); and **GID isolation on `modify_qp`** (slice 2) — on the RTR
-  transition (`IB_QP_AV`) it refuses a remote GID outside the tenant's subnet
-  and pins the source GID index to the tenant's. Unit-tested.
+  default).
+- **Connection-setup tenant isolation (slice 3), the primary control on a flat
+  VPC:** on `modify_qp`→RTR (`IB_QP_AV`), `checkModifyQP` resolves the peer's
+  tenant from `(dgid, dest_qp_num)` via the per-node agent and refuses unless it
+  matches the sandbox's own tenant (fail-closed on error/unknown). The registry
+  client (`registry.go`, host-local Unix socket, `RegisterQP`/`DeregisterQP`/
+  `QueryPeerTenant`), the `Policy` wiring (`SetRegistry`, platform-asserted
+  tenant), and the boot plumbing (OCI annotation `dev.gvisor.rdma/tenant` →
+  `SetRegistry`) are built and **unit-tested** (same-tenant allow, cross-tenant
+  deny, unknown/error fail-closed, register/deregister).
+- The slice-2 **GID-subnet check + sgid pinning** remain in tree but are
+  **superseded/dormant** on the flat VPC (a GID identifies a node, not a tenant);
+  kept for a future per-tenant GID.
 - Boot wiring (`createDeviceFile`), seccomp filter + filter-config gate.
 
 **Known gaps (tracked; do not assume end-to-end RDMA yet):**
-- **Tenant GID/VLAN config plumbing.** The GID-isolation logic is implemented and
-  tested but **inactive until a tenant GID index / subnet is configured** via
-  `Policy.SetTenantGID` — which needs the per-tenant GID/VLAN assignment plumbed
-  from the pod spec / device assignment (ADR-0001 Action Item 2). Until then
-  `modify_qp` is forwarded without GID enforcement (connections work, isolation
-  is not yet switched on).
+- **create_qp QPN registration (slice 3 next step).** `Policy.RegisterQP`/
+  `DeregisterQP` exist and are tested, but the `ioctl.go` call site is **not yet
+  wired**: it is blocked on the output-attribute marshaller fix above (reading
+  `RESP_QP_NUM` back correctly). Until QPs are registered, a real peer query
+  fails closed — so the enforcement path is correct but not yet end-to-end
+  functional. This is the immediate next task.
+- **Node agent.** The per-node DaemonSet (in-memory `QPN→tenant` table, `node→GID`
+  directory, agent↔agent query) is a separate component not in this repo; the
+  sentry speaks to it over the host-local socket. See ADR-0001 Action Item 2.
+- **Output-attribute handling.** See the marshaller limitation above — needed for
+  `create_qp`/`create_cq`/`reg_mr` outputs and QPN registration.
 - **FD attributes.** `FD_IN`/`FD_OUT` attributes carry guest fd numbers (e.g.
   completion-channel / async-event fds) that are not translated to host fds, so
   verbs referencing them are not yet supported.
 - **Extended (EX) `write()` commands** are refused (their response convention
   differs); non-extended commands are forwarded.
-- **Enum verification.** The uverbs object/method/attr/QP-type/command numeric constants
-  in `pkg/abi/linux/rdma_user_ioctl.go` are from the UAPI enum order and should
-  be re-verified against the target kernel headers; the policy treats them as
-  hints over a fail-closed structure, so drift weakens a hint rather than opening
-  a hole.
+- **Enum verification.** The uverbs object/method/attr/QP-type/command numeric
+  constants in `pkg/abi/linux/rdma_user_ioctl.go` were **verified against the
+  Linux 6.8 UAPI headers** (which fixed two earlier guesses: `QP_TYPE` attr id is
+  9 not 1, and `MODIFY_QP` command is 26 not 18). Re-verify if targeting a
+  different kernel; the policy treats them as hints over a fail-closed structure.
 - **Save/restore.** Not supported (live hardware + pinned memory).
 - **Hardware end-to-end.** Not yet run on the ConnectX-6 nodes; needs a deployed
   runsc build and is gated behind the node steps in

@@ -153,10 +153,19 @@ const (
 	UVERBS_METHOD_QP_DESTROY
 )
 
-// UVERBS_ATTR_CREATE_QP_TYPE is the attribute id carrying the QP type on the
-// UVERBS_OBJECT_QP/CREATE method (enum uverbs_attrs_create_qp_cmd_attr_ids).
-// Verify against ib_user_ioctl_cmds.h before relying on it for enforcement.
-const UVERBS_ATTR_CREATE_QP_TYPE = 1
+// Attribute ids on the UVERBS_OBJECT_QP/CREATE method (enum
+// uverbs_attrs_create_qp_cmd_attr_ids, ib_user_ioctl_cmds.h; verified against
+// the Linux 6.8 UAPI headers). These are core-namespace ids (ns 0), so the wire
+// attr_id equals the bare enum value.
+const (
+	UVERBS_ATTR_CREATE_QP_HANDLE      = 0  // output: new QP object handle
+	UVERBS_ATTR_CREATE_QP_TYPE        = 9  // input: ib_uverbs_qp_type
+	UVERBS_ATTR_CREATE_QP_RESP_QP_NUM = 14 // output: assigned QP number
+)
+
+// UVERBS_ATTR_DESTROY_QP_HANDLE is the input object-handle attribute on the
+// UVERBS_OBJECT_QP/DESTROY method (enum uverbs_attrs_destroy_qp_cmd_attr_ids).
+const UVERBS_ATTR_DESTROY_QP_HANDLE = 0
 
 // ib_uverbs_qp_type values (enum ib_uverbs_qp_type). RAW_PACKET lets userspace
 // send/receive arbitrary link-layer frames and is rejected by the rdmaproxy
@@ -180,11 +189,13 @@ const (
 	IB_USER_VERBS_CMD_FLAG_EXTENDED = 0x80000000
 
 	// IB_USER_VERBS_CMD_MODIFY_QP is the write() command that transitions a QP
-	// between states (RESET→INIT→RTR→RTS). The RTR transition carries the
-	// address vector (remote GID + source GID index) that the rdmaproxy
-	// isolation policy pins/checks. Verify this enum value against the target
-	// kernel's ib_user_verbs.h before enabling GID enforcement.
-	IB_USER_VERBS_CMD_MODIFY_QP = 18
+	// between states (RESET→INIT→RTR→RTS). There is no ioctl equivalent (enum
+	// uverbs_methods_qp has only CREATE/DESTROY), so modify_qp is always this
+	// legacy write() command. The RTR transition carries the peer identity
+	// (remote GID + remote QPN) the rdmaproxy isolation policy admits on.
+	// Ordinal 26 in the ib_user_verbs.h command enum (verified against the Linux
+	// 6.8 UAPI headers).
+	IB_USER_VERBS_CMD_MODIFY_QP = 26
 
 	// SizeofIBUverbsExCmdHdr is the size of the extra header that precedes the
 	// command body for extended (EX) write commands.
