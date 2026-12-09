@@ -234,6 +234,36 @@ const (
 	UVERBS_ATTR_DESTROY_CQ_RESP    = 1 // output: ib_uverbs_destroy_cq_resp (PTR_OUT)
 )
 
+// Methods on UVERBS_OBJECT_MR (enum uverbs_methods_mr, 6.8 UAPI
+// ib_user_ioctl_cmds.h). REG_DMABUF_MR registers GPU (or other dma-buf) memory
+// as an MR for GPUDirect RDMA: libibverbs' ibv_reg_dmabuf_mr. Ordinal 4.
+const (
+	UVERBS_METHOD_DM_MR_REG     = 0
+	UVERBS_METHOD_MR_DESTROY    = 1
+	UVERBS_METHOD_ADVISE_MR     = 2
+	UVERBS_METHOD_QUERY_MR      = 3
+	UVERBS_METHOD_REG_DMABUF_MR = 4
+)
+
+// Attribute ids for UVERBS_METHOD_REG_DMABUF_MR (enum
+// uverbs_attrs_reg_dmabuf_mr_cmd_attr_ids, 6.8 UAPI). The region is described by
+// OFFSET/LENGTH/IOVA within the dma-buf (not a CPU VA, so no VA translation is
+// needed), and FD is a UVERBS_ATTR_TYPE_FD input carrying the *guest* fd of the
+// dma-buf that nvproxy exported via NV_ESC_EXPORT_TO_DMABUF_FD — rdmaproxy
+// translates it to the host fd (see ioctl.go isFdInAttr). RESP_LKEY/RESP_RKEY
+// are small PTR_OUT (like RESP_QP_NUM) and must be redirected (isOutputPtrAttr).
+const (
+	UVERBS_ATTR_REG_DMABUF_MR_HANDLE       = 0 // output: new MR object handle (IDR)
+	UVERBS_ATTR_REG_DMABUF_MR_PD_HANDLE    = 1 // input: PD object handle (IDR)
+	UVERBS_ATTR_REG_DMABUF_MR_OFFSET       = 2 // input: u64 offset into the dma-buf
+	UVERBS_ATTR_REG_DMABUF_MR_LENGTH       = 3 // input: u64 length
+	UVERBS_ATTR_REG_DMABUF_MR_IOVA         = 4 // input: u64 iova
+	UVERBS_ATTR_REG_DMABUF_MR_FD           = 5 // input: dma-buf fd (UVERBS_ATTR_TYPE_FD)
+	UVERBS_ATTR_REG_DMABUF_MR_ACCESS_FLAGS = 6 // input: u32 access flags
+	UVERBS_ATTR_REG_DMABUF_MR_RESP_LKEY    = 7 // output: u32 lkey (PTR_OUT)
+	UVERBS_ATTR_REG_DMABUF_MR_RESP_RKEY    = 8 // output: u32 rkey (PTR_OUT)
+)
+
 // Offsets of the guest virtual addresses the mlx5 provider embeds in the
 // driver-private UHW_IN payload of create_cq / create_qp (struct
 // mlx5_ib_create_cq / mlx5_ib_create_qp, mlx5-abi.h). The host kernel pins each
@@ -315,8 +345,9 @@ const (
 	SizeofIBUverbsExCmdHdr = 8
 )
 
-// Bit in IBUverbsModifyQP.AttrMask indicating the address vector (ib_qp_dest)
-// is present (IB_QP_AV from enum ib_qp_attr_mask). Set on the RTR transition.
+// IB_QP_AV_MASK is the bit in IBUverbsModifyQP.AttrMask indicating the address
+// vector (ib_qp_dest) is present (IB_QP_AV from enum ib_qp_attr_mask). Set on
+// the RTR transition.
 const IB_QP_AV_MASK = 1 << 7
 
 // SizeofIBUverbsModifyQP is the size of the (non-extended) modify_qp command

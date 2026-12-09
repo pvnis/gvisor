@@ -22,7 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
-// policy is the control-path tenant-isolation engine for a sandbox's RDMA
+// Policy is the control-path tenant-isolation engine for a sandbox's RDMA
 // usage. It is the gVisor-side enforcement point described in
 // docs/gvisor-rdma/ADR-0001: the verbs data path (post_send via a mapped
 // doorbell) bypasses the sentry, but because a reliable-connected QP can only

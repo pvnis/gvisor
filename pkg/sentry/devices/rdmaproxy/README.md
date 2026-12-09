@@ -119,9 +119,14 @@ vcluster-multitenant repo.
   sentry speaks to it over the host-local socket. See ADR-0001 Action Item 2.
 - **Output-attribute handling.** See the marshaller limitation above — needed for
   `create_qp`/`create_cq`/`reg_mr` outputs and QPN registration.
-- **FD attributes.** `FD_IN`/`FD_OUT` attributes carry guest fd numbers (e.g.
-  completion-channel / async-event fds) that are not translated to host fds, so
-  verbs referencing them are not yet supported.
+- **FD attributes.** `FD_IN` attributes carry a guest fd number that is
+  translated to the host fd of the underlying object (see `isFdInAttr` /
+  `fdXlat` in `ioctl.go`): the dma-buf fd of `reg_dmabuf_mr` (GPUDirect RDMA) is
+  supported — nvproxy exports GPU memory as a dma-buf fd
+  (`NV_ESC_EXPORT_TO_DMABUF_FD`) wrapped as a `vfs.HostFDProvider`, and
+  rdmaproxy recovers the host fd for the host ioctl, restoring the guest value
+  on copy-back so no host fd leaks. Other fd-bearing verbs (completion-channel /
+  async-event `FD_IN`/`FD_OUT`) extend the same table as they are exercised.
 - **Extended (EX) `write()` commands** are refused (their response convention
   differs); non-extended commands are forwarded.
 - **Enum verification.** The uverbs object/method/attr/QP-type/command numeric

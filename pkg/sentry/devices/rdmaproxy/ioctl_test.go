@@ -32,12 +32,37 @@ func TestIsOutputPtrAttr(t *testing.T) {
 		{"qp create type is input", linux.UVERBS_OBJECT_QP, linux.UVERBS_METHOD_QP_CREATE, linux.UVERBS_ATTR_CREATE_QP_TYPE, false},
 		{"qp create handle is idr", linux.UVERBS_OBJECT_QP, linux.UVERBS_METHOD_QP_CREATE, linux.UVERBS_ATTR_CREATE_QP_HANDLE, false},
 		{"cq create resp_cqe", linux.UVERBS_OBJECT_CQ, linux.UVERBS_METHOD_CQ_CREATE, linux.UVERBS_ATTR_CREATE_CQ_RESP_CQE, true},
-		{"unknown object", linux.UVERBS_OBJECT_MR, 0, 0, false},
+		{"reg_dmabuf_mr resp_lkey", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_REG_DMABUF_MR, linux.UVERBS_ATTR_REG_DMABUF_MR_RESP_LKEY, true},
+		{"reg_dmabuf_mr resp_rkey", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_REG_DMABUF_MR, linux.UVERBS_ATTR_REG_DMABUF_MR_RESP_RKEY, true},
+		{"reg_dmabuf_mr fd is input", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_REG_DMABUF_MR, linux.UVERBS_ATTR_REG_DMABUF_MR_FD, false},
+		{"reg_dmabuf_mr handle is idr", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_REG_DMABUF_MR, linux.UVERBS_ATTR_REG_DMABUF_MR_HANDLE, false},
+		{"mr dm_mr_reg not output", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_DM_MR_REG, 0, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if got := isOutputPtrAttr(c.obj, c.method, c.attr); got != c.want {
 				t.Errorf("isOutputPtrAttr(%d,%d,%d) = %v, want %v", c.obj, c.method, c.attr, got, c.want)
+			}
+		})
+	}
+}
+
+func TestIsFdInAttr(t *testing.T) {
+	cases := []struct {
+		name              string
+		obj, method, attr uint16
+		want              bool
+	}{
+		{"reg_dmabuf_mr fd", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_REG_DMABUF_MR, linux.UVERBS_ATTR_REG_DMABUF_MR_FD, true},
+		{"reg_dmabuf_mr pd is not fd", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_REG_DMABUF_MR, linux.UVERBS_ATTR_REG_DMABUF_MR_PD_HANDLE, false},
+		{"reg_dmabuf_mr offset is not fd", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_REG_DMABUF_MR, linux.UVERBS_ATTR_REG_DMABUF_MR_OFFSET, false},
+		{"plain reg_mr method is not dmabuf", linux.UVERBS_OBJECT_MR, linux.UVERBS_METHOD_DM_MR_REG, linux.UVERBS_ATTR_REG_DMABUF_MR_FD, false},
+		{"qp create is not fd", linux.UVERBS_OBJECT_QP, linux.UVERBS_METHOD_QP_CREATE, linux.UVERBS_ATTR_REG_DMABUF_MR_FD, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isFdInAttr(c.obj, c.method, c.attr); got != c.want {
+				t.Errorf("isFdInAttr(%d,%d,%d) = %v, want %v", c.obj, c.method, c.attr, got, c.want)
 			}
 		})
 	}

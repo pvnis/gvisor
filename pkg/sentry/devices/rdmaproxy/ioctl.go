@@ -21,7 +21,18 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+// fdXlat records an FD-typed input attribute whose guest fd number was replaced
+// with the corresponding host fd for the duration of the host ioctl. The file
+// reference is held so the host fd stays valid across the call, and the guest
+// value is restored before the attrs array is copied back to the sandbox.
+type fdXlat struct {
+	off     int                  // byte offset of the attribute within the attrs region
+	guestFD uint64               // original IBUverbsAttr.Data (guest fd)
+	file    *vfs.FileDescription // held reference to the underlying host-backed file
+}
 
 // Bounds on a single RDMA_VERBS_IOCTL, to cap sentry memory use and reject
 // malformed commands before any allocation proportional to attacker input.
@@ -97,8 +108,29 @@ func isOutputPtrAttr(objectID, methodID, attrID uint16) bool {
 		case linux.UVERBS_METHOD_CQ_DESTROY:
 			return attrID == linux.UVERBS_ATTR_DESTROY_CQ_RESP
 		}
+	case linux.UVERBS_OBJECT_MR:
+		switch methodID {
+		case linux.UVERBS_METHOD_REG_DMABUF_MR:
+			// lkey/rkey are 4-byte PTR_OUT; the Len<=8 heuristic would leak the
+			// guest pointer to the host kernel (as with RESP_QP_NUM).
+			return attrID == linux.UVERBS_ATTR_REG_DMABUF_MR_RESP_LKEY ||
+				attrID == linux.UVERBS_ATTR_REG_DMABUF_MR_RESP_RKEY
+		}
 	}
 	return false
+}
+
+// isFdInAttr reports whether (objectID, methodID, attrID) is a
+// UVERBS_ATTR_TYPE_FD input: an attribute whose Data holds a *guest* fd number
+// (inline, Len 0) that must be translated to the host fd of the underlying
+// object before the ioctl is forwarded. Today the only such attribute is the
+// dma-buf fd of reg_dmabuf_mr (GPUDirect RDMA), which nvproxy exported via
+// NV_ESC_EXPORT_TO_DMABUF_FD and wrapped as a vfs.HostFDProvider. Extend as
+// other fd-bearing verbs (completion-channel / async-event fds) are supported.
+func isFdInAttr(objectID, methodID, attrID uint16) bool {
+	return objectID == linux.UVERBS_OBJECT_MR &&
+		methodID == linux.UVERBS_METHOD_REG_DMABUF_MR &&
+		attrID == linux.UVERBS_ATTR_REG_DMABUF_MR_FD
 }
 
 // verbsIoctl forwards a single RDMA_VERBS_IOCTL from the sandbox to the host.
@@ -183,6 +215,42 @@ func (fd *uverbsFD) verbsIoctl(ctx context.Context, t *kernel.Task, argPtr hosta
 		a.MarshalBytes(attrsBytes[off:])
 	}
 
+	// Translate FD-typed input attributes (e.g. reg_dmabuf_mr's dma-buf fd) from
+	// the guest fd number to the host fd of the underlying object. The fd is
+	// carried inline in Data (Len 0), so the pointer loop above skips it. We hold
+	// a reference to each file across the ioctl and restore the guest value on
+	// copy-back, so no host fd ever leaks into the sandbox.
+	var fdXlats []fdXlat
+	releaseFDXlats := func() {
+		for _, fx := range fdXlats {
+			fx.file.DecRef(ctx)
+		}
+	}
+	for i := 0; i < n; i++ {
+		a := &attrs[i]
+		if !isFdInAttr(hdr.ObjectID, hdr.MethodID, a.AttrID) {
+			continue
+		}
+		guestFD := int32(a.Data)
+		file := t.GetFile(guestFD)
+		if file == nil {
+			releaseFDXlats()
+			return 0, linuxerr.EBADF
+		}
+		hfp, ok := file.Impl().(vfs.HostFDProvider)
+		if !ok {
+			file.DecRef(ctx)
+			releaseFDXlats()
+			log.Warningf("rdmaproxy: fd attr %d (object=%d method=%d) is not a host-backed fd", a.AttrID, hdr.ObjectID, hdr.MethodID)
+			return 0, linuxerr.EINVAL
+		}
+		off := i * linux.SizeofIBUverbsAttr
+		fdXlats = append(fdXlats, fdXlat{off: off, guestFD: a.Data, file: file})
+		a.Data = uint64(uint32(hfp.HostFD()))
+		a.MarshalBytes(attrsBytes[off:])
+	}
+	defer releaseFDXlats()
+
 	// Connection-setup admission (ADR-0001): modify_qp is tunneled through
 	// INVOKE_WRITE, so the same-tenant check at the RTR transition must fire on
 	// this ioctl path — checkVerb above does not cover it, and the legacy Write()
@@ -238,6 +306,14 @@ func (fd *uverbsFD) verbsIoctl(ctx context.Context, t *kernel.Task, argPtr hosta
 		a.UnmarshalBytes(modAttrs[p.off:])
 		a.Data = p.userAddr
 		a.MarshalBytes(modAttrs[p.off:])
+	}
+	// Restore FD attributes to their guest fd number. The kernel does not write
+	// an input fd attr, but we substituted the host fd and must not surface it.
+	for _, fx := range fdXlats {
+		var a linux.IBUverbsAttr
+		a.UnmarshalBytes(modAttrs[fx.off:])
+		a.Data = fx.guestFD
+		a.MarshalBytes(modAttrs[fx.off:])
 	}
 	if n > 0 {
 		if _, err := t.CopyOutBytes(attrsAddr, modAttrs); err != nil {
