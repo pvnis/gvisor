@@ -279,8 +279,27 @@ func rdmaSysfsUpdateChroot(chroot string, spec *specs.Spec, conf *config.Config)
 	var snap *rdma.Snapshot
 	var err error
 	switch {
-	case specutils.RDMAEnabled(spec, conf):
-		snap, err = rdma.Collect("/sys", specutils.UverbsDevicesInSpec(spec))
+	case conf.RDMAProxy:
+		// Collect the RDMA sysfs topology host-wide. In Kubernetes the uverbs
+		// device is granted to the application container, not the sandbox
+		// (pause) container that runsc boots from, so UverbsDevicesInSpec(spec)
+		// is empty here and gating on it (RDMAEnabled) would leave the sandbox
+		// with no /sys/class/infiniband. The uverbs device *node* stays gated
+		// per-container in the sentry; this is read-only topology for the
+		// shared VF. If the host has no RDMA device, fall back to the GPU-only
+		// PCI snapshot when nvproxy is enabled.
+		var hostUverbs []rdma.UverbsSpec
+		if hostUverbs, err = rdma.DiscoverHostUverbs("/sys"); err != nil {
+			return fmt.Errorf("discovering host RDMA devices: %w", err)
+		}
+		switch {
+		case len(hostUverbs) > 0:
+			snap, err = rdma.Collect("/sys", hostUverbs)
+		case specutils.NVProxyEnabled(spec, conf):
+			snap, err = rdma.CollectGPUs("/sys")
+		default:
+			return nil
+		}
 	case specutils.NVProxyEnabled(spec, conf):
 		// No RDMA devices, but the GPUs' PCI placement is still wanted: NVML
 		// cannot report GPU topology without it. See rdma.CollectGPUs.

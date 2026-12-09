@@ -588,19 +588,16 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	linux.SetAFSSyscallPanic(conf.TestOnlyAFSSyscallPanic)
 
 	var rdmaSnap *rdma.Snapshot
-	if specutils.RDMAEnabled(spec, conf) {
-		// Load the RDMA sysfs snapshot serialized by the chroot stage.
-		var err error
-		if rdmaSnap, err = rdma.Load(rdma.Path); err != nil {
-			util.Fatalf("loading RDMA sysfs snapshot: %v", err)
-		}
-	} else if specutils.NVProxyEnabled(spec, conf) {
-		// The GPU-only snapshot (rdma.CollectGPUs) is absent on a host with
-		// no GPU PCI functions to describe, and the sandbox then simply has
-		// no PCI tree, as before.
-		if _, err := os.Stat(rdma.Path); err == nil {
+	if conf.RDMAProxy || specutils.NVProxyEnabled(spec, conf) {
+		// The chroot stage writes the sysfs snapshot when the host has RDMA
+		// devices (host-wide on an rdmaproxy node — the booting sandbox/pause
+		// spec need not list the device) or, failing that, GPUs. It is absent
+		// on a host with nothing to describe, and the sandbox then simply has
+		// no PCI tree, as before. Load it whenever present.
+		if _, serr := os.Stat(rdma.Path); serr == nil {
+			var err error
 			if rdmaSnap, err = rdma.Load(rdma.Path); err != nil {
-				util.Fatalf("loading GPU sysfs snapshot: %v", err)
+				util.Fatalf("loading RDMA/GPU sysfs snapshot: %v", err)
 			}
 		}
 	}

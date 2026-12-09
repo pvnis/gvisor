@@ -44,8 +44,8 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
-	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy"
 	"gvisor.dev/gvisor/pkg/sentry/fdimport"
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
@@ -1125,10 +1125,14 @@ func (l *Loader) installSeccompFilters() error {
 			NVProxyCaps:           nvproxyCaps,
 			TPUProxy:              specutils.TPUProxyEnabled(l.root.spec, l.root.conf),
 			AMDProxy:              specutils.AMDProxyEnabled(l.root.spec, l.root.conf),
-			RDMAProxy:             specutils.RDMAEnabled(l.root.spec, l.root.conf),
-			ControllerFD:          uint32(l.ctrl.srv.FD()),
-			CgoEnabled:            config.CgoEnabled,
-			PluginNetwork:         l.root.conf.Network == config.NetworkPlugin,
+			// Node-wide, not RDMAEnabled(l.root.spec): in k8s the uverbs device
+			// is on the app container, not the sandbox/pause spec we boot from,
+			// and seccomp filters are installed once at startup, so they must be
+			// as wide as any later container may request (mirrors NVProxy above).
+			RDMAProxy:     l.root.conf.RDMAProxy,
+			ControllerFD:  uint32(l.ctrl.srv.FD()),
+			CgoEnabled:    config.CgoEnabled,
+			PluginNetwork: l.root.conf.Network == config.NetworkPlugin,
 		}
 		if err := filter.Install(opts); err != nil {
 			return fmt.Errorf("installing seccomp filters: %w", err)
