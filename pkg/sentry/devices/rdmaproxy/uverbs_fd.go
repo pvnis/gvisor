@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
@@ -105,16 +106,87 @@ func (fd *uverbsFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, ar
 	}
 }
 
-// Write implements vfs.FileDescriptionImpl.Write.
+// Bounds on a single legacy write() command.
+const (
+	maxWriteCmd  = 1 << 20 // 1 MiB command buffer
+	maxWriteResp = 1 << 20 // 1 MiB response buffer
+)
+
+// Write implements vfs.FileDescriptionImpl.Write, forwarding the legacy
+// write()-based verbs command interface to the host.
 //
-// The legacy write()-based verbs command interface embeds a userspace response
-// pointer at a command-specific offset, which cannot be translated generically
-// without a per-command schema. Modern rdma-core on a >=5.something kernel uses
-// the RDMA_VERBS_IOCTL path for core verbs, so we fail this closed rather than
-// risk forwarding an untranslated pointer. See the package README.
+// This is the path used by modify_qp (QP state transitions), which has no
+// modern ioctl equivalent and is required for connection establishment. For a
+// command with output (OutWords > 0) the response is addressed by a userspace
+// pointer that is, by the ib_user_verbs.h convention, the first field of the
+// command body; we redirect it to a sentry buffer and copy the result back.
+//
+// Extended (EX) commands use a different response convention and are refused.
+// modify_qp also runs through the tenant-isolation policy (GID pinning /
+// remote-GID check) before being forwarded.
 func (fd *uverbsFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
-	log.Infof("rdmaproxy: refusing legacy write() verbs command on fd %d (use the ioctl interface)", fd.hostFD)
-	return 0, linuxerr.EOPNOTSUPP
+	t := kernel.TaskFromContext(ctx)
+	if t == nil {
+		panic("Write should be called from a task context")
+	}
+	count := src.NumBytes()
+	if count < linux.SizeofIBUverbsCmdHdr {
+		return 0, linuxerr.EINVAL
+	}
+	if count > maxWriteCmd {
+		log.Warningf("rdmaproxy: write command of %d bytes exceeds max %d", count, maxWriteCmd)
+		return 0, linuxerr.EINVAL
+	}
+	buf := make([]byte, count)
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+
+	var hdr linux.IBUverbsCmdHdr
+	hdr.UnmarshalBytes(buf)
+	if hdr.Command&linux.IB_USER_VERBS_CMD_FLAG_EXTENDED != 0 {
+		// EX commands prepend an ex-cmd header and address output differently;
+		// not supported yet (fail-closed).
+		log.Infof("rdmaproxy: refusing extended write() command %#x on fd %d", hdr.Command, fd.hostFD)
+		return 0, linuxerr.EOPNOTSUPP
+	}
+	cmdNum := hdr.Command & linux.IB_USER_VERBS_CMD_COMMAND_MASK
+	bodyOff := linux.SizeofIBUverbsCmdHdr
+
+	// Tenant-isolation admission for QP state transitions.
+	if cmdNum == linux.IB_USER_VERBS_CMD_MODIFY_QP && fd.device.policy != nil {
+		if err := fd.device.policy.checkModifyQP(buf[bodyOff:]); err != nil {
+			return 0, err
+		}
+	}
+
+	// Redirect the response pointer (first field of the body) to a sentry
+	// buffer for commands that produce output.
+	var respUserAddr uint64
+	var outbuf []byte
+	if hdr.OutWords > 0 {
+		if len(buf) < bodyOff+8 {
+			return 0, linuxerr.EINVAL
+		}
+		outlen := int(hdr.OutWords) * 4
+		if outlen > maxWriteResp {
+			return 0, linuxerr.EINVAL
+		}
+		respUserAddr = hostarch.ByteOrder.Uint64(buf[bodyOff : bodyOff+8])
+		outbuf = make([]byte, outlen)
+		hostarch.ByteOrder.PutUint64(buf[bodyOff:bodyOff+8], bufPtrValue(outbuf))
+	}
+
+	n, err := writeInvokeBytes(fd.hostFD, buf)
+	if err != nil {
+		return 0, err
+	}
+	if outbuf != nil && respUserAddr != 0 {
+		if _, err := t.CopyOutBytes(hostarch.Addr(respUserAddr), outbuf); err != nil {
+			return 0, err
+		}
+	}
+	return int64(n), nil
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.

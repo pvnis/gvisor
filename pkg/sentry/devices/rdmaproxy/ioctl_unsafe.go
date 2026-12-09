@@ -33,8 +33,17 @@ func ioctlInvokeBytes(hostFD int32, cmd uint32, buf []byte) (uintptr, error) {
 }
 
 // bufPtrValue returns the address of buf's first byte as a uint64, for storing
-// in an IBUverbsAttr.Data field that the host kernel will dereference. buf must
-// be kept alive by the caller until the host ioctl completes.
+// in a field (IBUverbsAttr.Data, or a legacy write() command's response
+// pointer) that the host kernel will dereference. buf must be kept alive by the
+// caller until the host syscall completes.
 func bufPtrValue(buf []byte) uint64 {
 	return uint64(uintptr(unsafe.Pointer(&buf[0])))
+}
+
+// writeInvokeBytes issues write(hostFD, &buf[0], len(buf)) on the host, for the
+// legacy verbs command interface. buf (and any sentry buffer its embedded
+// response pointer references) must be kept alive by the caller across the
+// call.
+func writeInvokeBytes(hostFD int32, buf []byte) (int, error) {
+	return unix.Write(int(hostFD), buf)
 }

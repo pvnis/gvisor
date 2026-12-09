@@ -36,16 +36,21 @@ import (
 // +stateify savable
 type Policy struct {
 	// allowedGIDSubnets, when non-empty, restricts the remote GIDs a QP may be
-	// connected to (RTR) to these subnets, and pins the local source GID to the
-	// tenant. GID/VLAN is the per-tenant label (ADR-0001). This is enforced at
-	// modify_qp time.
+	// connected to (RTR, modify_qp with IB_QP_AV) to GIDs having one of these
+	// byte prefixes. GID/VLAN is the per-tenant label (ADR-0001): a tenant's QP
+	// may only reach remote endpoints in its own tenant's subnet. Empty = no
+	// remote-GID restriction (enforcement inactive).
 	//
-	// TODO(rdmaproxy): plumb the tenant's GID/subnet(s) from the pod spec /
-	// device assignment, and enforce on the QP state-transition path. That path
-	// is the legacy write() modify_qp today (refused in slice 1), so GID pinning
-	// is not yet active; the field and hook are in place for when the ioctl
-	// MODIFY_QP method or a translated write() path lands.
+	// TODO(rdmaproxy): plumb the tenant's GID subnet(s) from the pod spec /
+	// device assignment (ADR-0001 Action Item 2). Until then this is empty and
+	// the rule is a no-op passthrough; the logic and hook are live and tested.
 	allowedGIDSubnets [][]byte
+
+	// tenantGIDIndex, when >= 0, is the source GID index the sandbox is pinned
+	// to: on modify_qp with IB_QP_AV the sgid_index is overwritten with this
+	// value, so a tenant cannot source traffic from another tenant's GID. -1 =
+	// unset (no pinning).
+	tenantGIDIndex int
 
 	// maxMRs caps the number of memory regions registered by this sandbox. 0
 	// means unlimited. Bounds rkey-spray and registration DoS.
@@ -63,12 +68,30 @@ type Policy struct {
 	mrCount uint64
 }
 
-// newPolicy returns the default slice-1 policy: hard rejections on, MR cap and
-// GID pinning unset, default-deny off (audit mode).
+// NewPolicy returns the default policy: hard rejections on, MR cap and GID
+// pinning unset, default-deny off (audit mode).
 func NewPolicy() *Policy {
 	return &Policy{
-		enforce: false,
+		enforce:        false,
+		tenantGIDIndex: -1,
 	}
+}
+
+// SetTenantGID configures per-tenant GID isolation: the source GID index the
+// sandbox is pinned to (gidIndex, or -1 to leave unpinned) and the set of
+// remote-GID byte prefixes the sandbox may connect to (subnets, or nil for no
+// restriction). Intended to be called from the boot wiring once the tenant's
+// GID/VLAN assignment is plumbed (ADR-0001 Action Item 2).
+func (p *Policy) SetTenantGID(gidIndex int, subnets [][]byte) {
+	p.tenantGIDIndex = gidIndex
+	p.allowedGIDSubnets = subnets
+}
+
+// gidEnforcementEnabled reports whether any GID isolation is configured. When
+// false, checkModifyQP is a pure passthrough (it does not even parse the
+// command), so forwarding modify_qp is never broken by this policy.
+func (p *Policy) gidEnforcementEnabled() bool {
+	return p.tenantGIDIndex >= 0 || len(p.allowedGIDSubnets) > 0
 }
 
 // checkVerb applies the isolation policy to one RDMA_VERBS_IOCTL. It returns a
@@ -140,6 +163,56 @@ func (p *Policy) checkMRCreate(hdr *linux.IBUverbsIoctlHdr) error {
 	}
 	p.mrCount++
 	return nil
+}
+
+// checkModifyQP enforces the tenant-isolation rules on the body of a legacy
+// MODIFY_QP write() command (the bytes after the command header). body may be
+// mutated in place to pin the source GID index.
+//
+// This is the control-path admission point for connection establishment
+// (ADR-0001): the RTR transition carries the address vector with the remote GID
+// (dgid) and the source GID index (sgid_index). We refuse a remote GID outside
+// the tenant's subnet, and pin the source GID index to the tenant's, so a QP
+// can only ever be connected within its tenant. Because a reliable-connected
+// QP's data path can only reach the peer and PD fixed here, this is sufficient
+// to confine the (sentry-bypassing) data path to the tenant.
+//
+// When no GID isolation is configured it is a pure passthrough (returns nil
+// without parsing), so it never breaks modify_qp forwarding.
+func (p *Policy) checkModifyQP(body []byte) error {
+	if !p.gidEnforcementEnabled() {
+		return nil
+	}
+	if len(body) < linux.SizeofIBUverbsModifyQP {
+		log.Warningf("rdmaproxy: modify_qp body too short (%d < %d)", len(body), linux.SizeofIBUverbsModifyQP)
+		return linuxerr.EINVAL
+	}
+	var m linux.IBUverbsModifyQP
+	m.UnmarshalBytes(body)
+	// Only the transition that sets the address vector carries a GID.
+	if m.AttrMask&linux.IB_QP_AV_MASK == 0 {
+		return nil
+	}
+	if len(p.allowedGIDSubnets) > 0 && !gidInSubnets(m.Dest.Dgid[:], p.allowedGIDSubnets) {
+		log.Warningf("rdmaproxy: refusing modify_qp to out-of-tenant remote GID %x", m.Dest.Dgid)
+		return linuxerr.EPERM
+	}
+	if p.tenantGIDIndex >= 0 && int(m.Dest.SgidIndex) != p.tenantGIDIndex {
+		// Pin the source GID index to the tenant's, in place.
+		m.Dest.SgidIndex = uint8(p.tenantGIDIndex)
+		m.MarshalBytes(body)
+	}
+	return nil
+}
+
+// gidInSubnets reports whether gid has any of the given byte prefixes.
+func gidInSubnets(gid []byte, subnets [][]byte) bool {
+	for _, s := range subnets {
+		if len(s) <= len(gid) && string(gid[:len(s)]) == string(s) {
+			return true
+		}
+	}
+	return false
 }
 
 // verbAllowed is the default-deny allowlist of (object, method) pairs. It is

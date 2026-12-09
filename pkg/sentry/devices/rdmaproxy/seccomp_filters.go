@@ -41,6 +41,11 @@ func Filters() seccomp.SyscallRules {
 			seccomp.NonNegativeFD{},
 			seccomp.EqualTo(linux.RDMA_VERBS_IOCTL),
 		},
+		// Forward the legacy write()-based verbs command interface (modify_qp,
+		// etc.) to the host uverbs fd.
+		unix.SYS_WRITE: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+		},
 		// Map the doorbell/BAR/CQ/QP buffer pages of the host uverbs fd.
 		unix.SYS_MMAP: seccomp.PerArg{
 			seccomp.AnyValue{},

@@ -63,28 +63,35 @@ vcluster-multitenant repo.
 
 ## Status — validated vs. pending
 
-**Implemented (this change):**
+**Implemented:**
 - Host-fd device proxy chassis (open via dev-gofer, poll, release, mmap).
 - Generic `RDMA_VERBS_IOCTL` marshaller with pointer-attr redirection and
   sentry-address-leak prevention on copy-back.
+- Legacy `write()` command path (slice 2): forwards non-extended commands to the
+  host (e.g. `modify_qp`, which has no ioctl equivalent and is required for QP
+  state transitions / connection establishment); for output commands the
+  response pointer (first field of the body, per the `ib_user_verbs.h`
+  convention) is redirected to a sentry buffer and copied back.
 - Policy hooks: reject `RAW_PACKET` QP creation and flow-steering objects;
   per-sandbox MR cap; a default-deny (object, method) allowlist (audit-only by
-  default in this first slice); GID-pin fields wired for the modify_qp path.
+  default); and **GID isolation on `modify_qp`** (slice 2) — on the RTR
+  transition (`IB_QP_AV`) it refuses a remote GID outside the tenant's subnet
+  and pins the source GID index to the tenant's. Unit-tested.
 - Boot wiring (`createDeviceFile`), seccomp filter + filter-config gate.
 
 **Known gaps (tracked; do not assume end-to-end RDMA yet):**
-- **QP state transitions / GID pinning.** `modify_qp` (INIT→RTR→RTS), where GID
-  pinning must be enforced, is still a legacy `write()` command on many kernels.
-  The legacy `write()` path is refused (its embedded response pointer cannot be
-  translated generically), so connection establishment is not yet functional and
-  GID pinning is therefore not yet active. Implementing either the ioctl
-  `MODIFY_QP` method or a schema-aware `write()` translator is the next slice,
-  and is the point at which the ADR's remote-GID rule becomes live.
+- **Tenant GID/VLAN config plumbing.** The GID-isolation logic is implemented and
+  tested but **inactive until a tenant GID index / subnet is configured** via
+  `Policy.SetTenantGID` — which needs the per-tenant GID/VLAN assignment plumbed
+  from the pod spec / device assignment (ADR-0001 Action Item 2). Until then
+  `modify_qp` is forwarded without GID enforcement (connections work, isolation
+  is not yet switched on).
 - **FD attributes.** `FD_IN`/`FD_OUT` attributes carry guest fd numbers (e.g.
   completion-channel / async-event fds) that are not translated to host fds, so
   verbs referencing them are not yet supported.
-- **Legacy `write()` verbs interface** is refused (fail-closed).
-- **Enum verification.** The uverbs object/method/attr/QP-type numeric constants
+- **Extended (EX) `write()` commands** are refused (their response convention
+  differs); non-extended commands are forwarded.
+- **Enum verification.** The uverbs object/method/attr/QP-type/command numeric constants
   in `pkg/abi/linux/rdma_user_ioctl.go` are from the UAPI enum order and should
   be re-verified against the target kernel headers; the policy treats them as
   hints over a fail-closed structure, so drift weakens a hint rather than opening

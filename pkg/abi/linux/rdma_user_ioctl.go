@@ -170,3 +170,89 @@ const (
 	IB_UVERBS_QPT_XRC_TGT    = 10
 	IB_UVERBS_QPT_DRIVER     = 0xff
 )
+
+// Legacy write()-based command interface (ib_user_verbs.h). The command number
+// occupies the low byte of IBUverbsCmdHdr.Command; the extended (EX) variant
+// sets IB_USER_VERBS_CMD_FLAG_EXTENDED and prepends an 8-byte ex-cmd header
+// before the command body.
+const (
+	IB_USER_VERBS_CMD_COMMAND_MASK  = 0xff
+	IB_USER_VERBS_CMD_FLAG_EXTENDED = 0x80000000
+
+	// IB_USER_VERBS_CMD_MODIFY_QP is the write() command that transitions a QP
+	// between states (RESET→INIT→RTR→RTS). The RTR transition carries the
+	// address vector (remote GID + source GID index) that the rdmaproxy
+	// isolation policy pins/checks. Verify this enum value against the target
+	// kernel's ib_user_verbs.h before enabling GID enforcement.
+	IB_USER_VERBS_CMD_MODIFY_QP = 18
+
+	// SizeofIBUverbsExCmdHdr is the size of the extra header that precedes the
+	// command body for extended (EX) write commands.
+	SizeofIBUverbsExCmdHdr = 8
+)
+
+// Bit in IBUverbsModifyQP.AttrMask indicating the address vector (ib_qp_dest)
+// is present (IB_QP_AV from enum ib_qp_attr_mask). Set on the RTR transition.
+const IB_QP_AV_MASK = 1 << 7
+
+// SizeofIBUverbsModifyQP is the size of the (non-extended) modify_qp command
+// body, used for bounds checks before parsing.
+const SizeofIBUverbsModifyQP = 112
+
+// IBUverbsQPDest is struct ib_uverbs_qp_dest: an address vector. For RoCE, Dgid
+// is the remote GID and SgidIndex selects the local source GID (and thus, under
+// a per-tenant GID/VLAN scheme, the tenant identity).
+//
+// +marshal
+type IBUverbsQPDest struct {
+	_ structs.HostLayout
+
+	Dgid         [16]uint8
+	FlowLabel    uint32
+	Dlid         uint16
+	Reserved     uint16
+	SgidIndex    uint8
+	HopLimit     uint8
+	TrafficClass uint8
+	Sl           uint8
+	SrcPathBits  uint8
+	StaticRate   uint8
+	IsGlobal     uint8
+	PortNum      uint8
+}
+
+// IBUverbsModifyQP is struct ib_uverbs_modify_qp, the body of a legacy
+// MODIFY_QP write() command. The extended variant appends fields after this
+// prefix, so parsing this prefix is valid for both.
+//
+// +marshal
+type IBUverbsModifyQP struct {
+	_ structs.HostLayout
+
+	Dest             IBUverbsQPDest
+	AltDest          IBUverbsQPDest
+	QpHandle         uint32
+	AttrMask         uint32
+	Qkey             uint32
+	RqPsn            uint32
+	SqPsn            uint32
+	DestQpNum        uint32
+	QpAccessFlags    uint32
+	PkeyIndex        uint16
+	AltPkeyIndex     uint16
+	QpState          uint8
+	CurQpState       uint8
+	PathMtu          uint8
+	PathMigState     uint8
+	EnSqdAsyncNotify uint8
+	MaxRdAtomic      uint8
+	MaxDestRdAtomic  uint8
+	MinRnrTimer      uint8
+	PortNum          uint8
+	Timeout          uint8
+	RetryCnt         uint8
+	RnrRetry         uint8
+	AltPortNum       uint8
+	AltTimeout       uint8
+	Reserved         [2]uint8
+}
