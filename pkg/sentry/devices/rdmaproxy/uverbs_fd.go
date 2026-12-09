@@ -101,7 +101,7 @@ func (fd *uverbsFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, ar
 		// unknown ioctls are refused rather than blindly forwarded (forwarding
 		// a command with an embedded, untranslated userspace response pointer
 		// would corrupt sentry memory).
-		log.Infof("rdmaproxy: refusing unsupported uverbs ioctl %#x on fd %d", cmd, fd.hostFD)
+		log.Warningf("rdmaproxy: refusing unsupported uverbs ioctl %#x on fd %d", cmd, fd.hostFD)
 		return 0, linuxerr.ENOTTY
 	}
 }
@@ -147,7 +147,7 @@ func (fd *uverbsFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.
 	if hdr.Command&linux.IB_USER_VERBS_CMD_FLAG_EXTENDED != 0 {
 		// EX commands prepend an ex-cmd header and address output differently;
 		// not supported yet (fail-closed).
-		log.Infof("rdmaproxy: refusing extended write() command %#x on fd %d", hdr.Command, fd.hostFD)
+		log.Warningf("rdmaproxy: refusing extended write() command %#x on fd %d", hdr.Command, fd.hostFD)
 		return 0, linuxerr.EOPNOTSUPP
 	}
 	cmdNum := hdr.Command & linux.IB_USER_VERBS_CMD_COMMAND_MASK

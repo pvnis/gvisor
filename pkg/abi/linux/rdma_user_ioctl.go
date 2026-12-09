@@ -147,6 +147,29 @@ const (
 	UVERBS_OBJECT_ASYNC_EVENT
 )
 
+// Driver-specific udata attributes (UVERBS_UDATA_DRIVER_DATA_NS << NS_SHIFT,
+// ib_user_ioctl_cmds.h). These carry provider-private command/response data and
+// appear on many methods (e.g. mlx5 returns its pdn from alloc_pd via UHW_OUT).
+// UHW_OUT is always a PTR_OUT regardless of object/method, so it must be
+// redirected even when short (<=8 bytes), where the inline heuristic fails.
+const (
+	UVERBS_ATTR_UHW_IN  = 0x1000 // 4096
+	UVERBS_ATTR_UHW_OUT = 0x1001 // 4097
+)
+
+// Attribute ids for UVERBS_METHOD_INVOKE_WRITE (enum
+// uverbs_attrs_invoke_write_cmd_attr_ids, core namespace → literal values).
+// rdma-core tunnels the legacy write() verbs (query_device, query_port,
+// alloc_pd, reg_mr, ...) through this ioctl rather than write(): CORE_IN is the
+// command body, CORE_OUT the response buffer, WRITE_CMD the inline legacy
+// command number. CORE_OUT is a PTR_OUT and is frequently <=8 bytes (e.g.
+// alloc_pd's 4-byte pd handle), so it must be redirected like any small PTR_OUT.
+const (
+	UVERBS_ATTR_CORE_IN   = 0
+	UVERBS_ATTR_CORE_OUT  = 1
+	UVERBS_ATTR_WRITE_CMD = 2
+)
+
 // Methods on UVERBS_OBJECT_DEVICE (enum uverbs_methods_device, 6.8 UAPI
 // ib_user_ioctl_cmds.h). Verified at runtime against mlx5 + rdma-core 50:
 // ibv_open_device issues GET_CONTEXT (=3) on the device object.

@@ -54,14 +54,27 @@ type ptrAttr struct {
 // heuristic alone mis-handles them. Sourced from the Linux 6.8 uverbs method
 // specs (drivers/infiniband/core/uverbs_std_types_*.c).
 //
-// Only verbs that rdma-core issues over the ioctl interface need entries here;
-// write()-based verbs (alloc_pd, reg_mr, ...) return their outputs through the
-// write() response pointer handled in uverbs_fd.go. Extend as more ioctl verbs
-// with small outputs are exercised (e.g. REG_DMABUF_MR for GPUDirect).
+// rdma-core (v50 on the nodes) does not use raw write() for these verbs: it
+// tunnels the legacy write commands (query_device, query_port, alloc_pd,
+// reg_mr, ...) through UVERBS_OBJECT_DEVICE/INVOKE_WRITE, whose CORE_OUT
+// response buffer is handled above. Extend as more ioctl verbs with small
+// outputs are exercised (e.g. REG_DMABUF_MR for GPUDirect).
 func isOutputPtrAttr(objectID, methodID, attrID uint16) bool {
+	// UHW_OUT carries provider-private response data (e.g. mlx5's pdn from
+	// alloc_pd, or per-QP driver state) on many methods and is always a
+	// PTR_OUT. When it is short (<=8 bytes) the Len>8⇒pointer heuristic would
+	// treat it as inline and leak the guest pointer to the host kernel; always
+	// redirect it, independent of object/method.
+	if attrID == linux.UVERBS_ATTR_UHW_OUT {
+		return true
+	}
 	switch objectID {
 	case linux.UVERBS_OBJECT_DEVICE:
 		switch methodID {
+		case linux.UVERBS_METHOD_INVOKE_WRITE:
+			// Tunneled legacy write() verb: CORE_OUT is the response buffer
+			// (always a PTR_OUT), often <=8 bytes (e.g. alloc_pd's pd handle).
+			return attrID == linux.UVERBS_ATTR_CORE_OUT
 		case linux.UVERBS_METHOD_GET_CONTEXT:
 			return attrID == linux.UVERBS_ATTR_GET_CONTEXT_NUM_COMP_VECTORS ||
 				attrID == linux.UVERBS_ATTR_GET_CONTEXT_CORE_SUPPORT
