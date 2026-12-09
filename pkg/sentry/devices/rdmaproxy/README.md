@@ -86,8 +86,10 @@ vcluster-multitenant repo.
   response pointer (first field of the body, per the `ib_user_verbs.h`
   convention) is redirected to a sentry buffer and copied back.
 - Policy hooks: reject `RAW_PACKET` QP creation and flow-steering objects;
-  per-sandbox MR cap; a default-deny (object, method) allowlist (audit-only by
-  default).
+  **unconditionally refuse the entire driver-specific (mlx5 DEVX) object
+  namespace** — always on, not gated on the audit/enforce switch, because DEVX
+  bypasses the core-verbs isolation model (ADR-0002 Action Item 0); per-sandbox
+  MR cap; a default-deny core (object, method) allowlist (audit-only by default).
 - **Connection-setup tenant isolation (slice 3), the primary control on a flat
   VPC:** on `modify_qp`→RTR (`IB_QP_AV`), `checkModifyQP` resolves the peer's
   tenant from `(dgid, dest_qp_num)` via the per-node agent and refuses unless it

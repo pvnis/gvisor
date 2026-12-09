@@ -59,10 +59,11 @@ type Policy struct {
 	maxMRs uint64
 
 	// enforce selects enforcement vs. audit-only for the non-fatal rules. The
-	// hard rejections (raw-packet QP, flow steering) always apply. Default-deny
-	// of unknown (object, method) pairs is gated on enforce; it is off by
-	// default in slice 1 so the proxy mechanics can be validated against real
-	// rdma-core traffic before the allowlist is proven complete.
+	// hard rejections always apply regardless: raw-packet QP, flow steering, and
+	// the entire driver-specific (mlx5 DEVX) object namespace (see checkVerb).
+	// Default-deny of unknown core (object, method) pairs is gated on enforce; it
+	// is off by default in slice 1 so the proxy mechanics can be validated
+	// against real rdma-core traffic before the allowlist is proven complete.
 	enforce bool
 
 	mu sync.Mutex `state:"nosave"`
@@ -154,6 +155,21 @@ func (p *Policy) checkPeerTenant(dgid []byte, peerQPN uint32) error {
 // checkVerb applies the isolation policy to one RDMA_VERBS_IOCTL. It returns a
 // non-nil error (EPERM) to refuse the command.
 func (p *Policy) checkVerb(t *kernel.Task, hdr *linux.IBUverbsIoctlHdr, attrs []linux.IBUverbsAttr) error {
+	// Fail-closed on the entire driver-specific object namespace (mlx5 DEVX and
+	// its relatives: DEVX_OBJ/UMEM, FLOW_MATCHER, UAR, VAR, ...), always — this
+	// is NOT gated on enforce/audit mode. The ADR-0001 isolation argument reasons
+	// only about the core verbs interface (QP/CQ/MR creation + the modify_qp→RTR
+	// peer-tenant check); DEVX lets userspace create QPs, flow steering and UARs
+	// directly in firmware, entirely outside that model, so a tenant on the
+	// shared VF could use it to stand up a QP that never hits checkModifyQP and
+	// thereby escape the peer-tenant check. Until DEVX is brought under the
+	// isolation model (ADR-0002 slices A–D), refuse the whole driver namespace.
+	// Namespace 0 is core verbs; any non-zero namespace is driver-specific.
+	if hdr.ObjectID&linux.UVERBS_ID_NS_MASK != 0 {
+		log.Warningf("rdmaproxy: refusing driver-specific uverbs object %#x (mlx5 DEVX / direct-firmware interface) — not supported under RDMA tenant isolation (ADR-0002)", hdr.ObjectID)
+		return linuxerr.EPERM
+	}
+
 	switch hdr.ObjectID {
 	case linux.UVERBS_OBJECT_QP:
 		if hdr.MethodID == linux.UVERBS_METHOD_QP_CREATE {

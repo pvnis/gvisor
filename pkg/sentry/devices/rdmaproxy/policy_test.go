@@ -269,3 +269,40 @@ func TestAdmitInvokeWriteModifyQP(t *testing.T) {
 		}
 	})
 }
+
+// TestCheckVerbRefusesDriverNamespace verifies ADR-0002 Action Item 0: the
+// mlx5 DEVX / driver-specific object namespace is refused unconditionally,
+// regardless of enforce vs. audit mode, because it bypasses the core-verbs
+// isolation model (it can create QPs that never reach checkModifyQP).
+func TestCheckVerbRefusesDriverNamespace(t *testing.T) {
+	driverObjs := []uint16{
+		linux.MLX5_IB_OBJECT_DEVX,
+		linux.MLX5_IB_OBJECT_DEVX_OBJ,
+		linux.MLX5_IB_OBJECT_DEVX_UMEM,
+		linux.MLX5_IB_OBJECT_FLOW_MATCHER,
+		linux.MLX5_IB_OBJECT_UAR,
+	}
+	for _, enforce := range []bool{false, true} {
+		for _, obj := range driverObjs {
+			p := NewPolicy()
+			p.enforce = enforce
+			hdr := &linux.IBUverbsIoctlHdr{ObjectID: obj}
+			if err := p.checkVerb(nil, hdr, nil); !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("checkVerb(object=%#x, enforce=%v) = %v, want EPERM", obj, enforce, err)
+			}
+		}
+	}
+}
+
+// TestCheckVerbAllowsCoreInAuditMode verifies the DEVX fail-closed does not
+// spill onto the core namespace: a core-namespace verb must still pass in audit
+// mode (enforce off), as the validated RC/GPUDirect data path relies on.
+func TestCheckVerbAllowsCoreInAuditMode(t *testing.T) {
+	p := NewPolicy() // enforce=false (audit)
+	for _, obj := range []uint16{linux.UVERBS_OBJECT_PD, linux.UVERBS_OBJECT_CQ, linux.UVERBS_OBJECT_MR} {
+		hdr := &linux.IBUverbsIoctlHdr{ObjectID: obj}
+		if err := p.checkVerb(nil, hdr, nil); err != nil {
+			t.Errorf("checkVerb(core object=%#x, audit) = %v, want nil", obj, err)
+		}
+	}
+}

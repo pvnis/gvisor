@@ -147,6 +147,35 @@ const (
 	UVERBS_OBJECT_ASYNC_EVENT
 )
 
+// UVERBS_ID_NS_MASK / UVERBS_ID_NS_SHIFT split a uverbs object id (also method
+// and attribute ids) into a namespace in the high bits and an index in the low
+// bits (ib_user_ioctl_verbs.h). Namespace 0 is the core verbs interface — the
+// uverbs_default_objects enum above; any non-zero namespace is driver-specific.
+const (
+	UVERBS_ID_NS_MASK  = 0xF000
+	UVERBS_ID_NS_SHIFT = 12
+)
+
+// mlx5 driver-specific objects (enum mlx5_ib_objects, mlx5_user_ioctl_cmds.h),
+// all in driver namespace 1. This is the DEVX / direct-firmware interface: it
+// creates QPs, flow steering, UARs, etc. directly in firmware, bypassing the
+// core verbs surface. It is entirely outside the ADR-0001 isolation model, so
+// the rdmaproxy policy refuses the whole driver namespace unconditionally (see
+// policy.checkVerb and docs/gvisor-rdma/ADR-0002). Listed here for clarity and
+// for the policy tests; the enforcement keys on the namespace, not these ids.
+const (
+	MLX5_IB_OBJECT_DEVX = (1 << UVERBS_ID_NS_SHIFT) + iota
+	MLX5_IB_OBJECT_DEVX_OBJ
+	MLX5_IB_OBJECT_DEVX_UMEM
+	MLX5_IB_OBJECT_FLOW_MATCHER
+	MLX5_IB_OBJECT_DEVX_ASYNC_CMD_FD
+	MLX5_IB_OBJECT_DEVX_ASYNC_EVENT_FD
+	MLX5_IB_OBJECT_VAR
+	MLX5_IB_OBJECT_PP
+	MLX5_IB_OBJECT_UAR
+	MLX5_IB_OBJECT_STEERING_ANCHOR
+)
+
 // Driver-specific udata attributes (UVERBS_UDATA_DRIVER_DATA_NS << NS_SHIFT,
 // ib_user_ioctl_cmds.h). These carry provider-private command/response data and
 // appear on many methods (e.g. mlx5 returns its pdn from alloc_pd via UHW_OUT).
