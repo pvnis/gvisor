@@ -18,6 +18,10 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 )
 
 // ioctlInvokeBytes issues ioctl(hostFD, cmd, &buf[0]) on the host. The caller
@@ -46,4 +50,47 @@ func bufPtrValue(buf []byte) uint64 {
 // call.
 func writeInvokeBytes(hostFD int32, buf []byte) (int, error) {
 	return unix.Write(int(hostFD), buf)
+}
+
+// shadowMapContiguous reserves a PROT_NONE host virtual-address window of length
+// bytes and mremaps each pinned range's sentry-internal mapping into it, so the
+// (possibly physically-fragmented) guest range becomes a single contiguous host
+// VA that backs the same physical pages. It returns the base host address, which
+// the caller passes to the host kernel as an MR's `start`: the kernel's
+// get_user_pages then pins the real backing pages rather than an unmapped guest
+// address. The caller unmaps the window with munmapRaw once the host has taken
+// its own page reference, but must keep the PinnedRanges alive for the MR's
+// lifetime so the sentry does not relocate the pages under the HCA.
+//
+// This mirrors tpuproxy/vfio's iommuMapDma (pkg/sentry/devices/tpuproxy/vfio).
+func shadowMapContiguous(prs []mm.PinnedRange, length uintptr) (uintptr, error) {
+	m, _, errno := unix.RawSyscall6(unix.SYS_MMAP, 0, length, unix.PROT_NONE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS, ^uintptr(0), 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	sentryAddr := m
+	for _, pr := range prs {
+		ims, err := pr.File.MapInternal(memmap.FileRange{Start: pr.Offset, End: pr.Offset + uint64(pr.Source.Length())}, hostarch.ReadWrite)
+		if err != nil {
+			unix.RawSyscall(unix.SYS_MUNMAP, m, length, 0)
+			return 0, err
+		}
+		for !ims.IsEmpty() {
+			im := ims.Head()
+			if _, _, errno := unix.RawSyscall6(unix.SYS_MREMAP, im.Addr(), 0, uintptr(im.Len()), linux.MREMAP_MAYMOVE|linux.MREMAP_FIXED, sentryAddr, 0); errno != 0 {
+				unix.RawSyscall(unix.SYS_MUNMAP, m, length, 0)
+				return 0, errno
+			}
+			sentryAddr += uintptr(im.Len())
+			ims = ims.Tail()
+		}
+	}
+	return m, nil
+}
+
+// munmapRaw unmaps a shadow window previously returned by shadowMapContiguous.
+func munmapRaw(addr, length uintptr) {
+	if addr != 0 {
+		unix.RawSyscall(unix.SYS_MUNMAP, addr, length, 0)
+	}
 }

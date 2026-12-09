@@ -228,8 +228,24 @@ const (
 	UVERBS_METHOD_CQ_CREATE  = 0
 	UVERBS_METHOD_CQ_DESTROY = 1
 
+	UVERBS_ATTR_CREATE_CQ_HANDLE   = 0 // output: new CQ object handle (IDR)
 	UVERBS_ATTR_CREATE_CQ_RESP_CQE = 6 // output: resize/actual cqe (PTR_OUT)
+	UVERBS_ATTR_DESTROY_CQ_HANDLE  = 0 // input object handle (IDR)
 	UVERBS_ATTR_DESTROY_CQ_RESP    = 1 // output: ib_uverbs_destroy_cq_resp (PTR_OUT)
+)
+
+// Offsets of the guest virtual addresses the mlx5 provider embeds in the
+// driver-private UHW_IN payload of create_cq / create_qp (struct
+// mlx5_ib_create_cq / mlx5_ib_create_qp, mlx5-abi.h). The host kernel pins each
+// via ib_umem_get, so rdmaproxy must translate them to pinned host-backed
+// addresses (see mr.go). A zero address means the field is unused and is skipped.
+const (
+	MLX5_IB_CREATE_CQ_BUF_ADDR_OFF = 0 // __aligned_u64 buf_addr
+	MLX5_IB_CREATE_CQ_DB_ADDR_OFF  = 8 // __aligned_u64 db_addr
+
+	MLX5_IB_CREATE_QP_BUF_ADDR_OFF    = 0  // __aligned_u64 buf_addr
+	MLX5_IB_CREATE_QP_DB_ADDR_OFF     = 8  // __aligned_u64 db_addr
+	MLX5_IB_CREATE_QP_SQ_BUF_ADDR_OFF = 40 // union { __aligned_u64 sq_buf_addr; ... }
 )
 
 // ib_uverbs_qp_type values (enum ib_uverbs_qp_type). RAW_PACKET lets userspace
@@ -259,8 +275,16 @@ const (
 	// legacy write() command. The RTR transition carries the peer identity
 	// (remote GID + remote QPN) the rdmaproxy isolation policy admits on.
 	// Ordinal 26 in the ib_user_verbs.h command enum (verified against the Linux
-	// 6.8 UAPI headers).
+	// 6.8 UAPI headers). NOTE: rdma-core v50 does not issue this over write();
+	// it tunnels it through UVERBS_OBJECT_DEVICE/INVOKE_WRITE (see ioctl.go).
 	IB_USER_VERBS_CMD_MODIFY_QP = 26
+
+	// IB_USER_VERBS_CMD_REG_MR / DEREG_MR register and release a memory region.
+	// Tunneled through INVOKE_WRITE; reg_mr's start address is a guest VA that
+	// rdmaproxy translates to a pinned host-backed address (see mr.go). Ordinals
+	// 9 and 13 in the ib_user_verbs.h command enum.
+	IB_USER_VERBS_CMD_REG_MR   = 9
+	IB_USER_VERBS_CMD_DEREG_MR = 13
 
 	// SizeofIBUverbsExCmdHdr is the size of the extra header that precedes the
 	// command body for extended (EX) write commands.

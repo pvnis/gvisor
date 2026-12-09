@@ -204,3 +204,68 @@ func TestCheckModifyQPPeerTenant(t *testing.T) {
 		}
 	})
 }
+
+// invokeWriteAttrs builds the inline attribute array of an INVOKE_WRITE ioctl
+// carrying the given legacy write command number.
+func invokeWriteAttrs(writeCmd uint64) []linux.IBUverbsAttr {
+	return []linux.IBUverbsAttr{{
+		AttrID: linux.UVERBS_ATTR_WRITE_CMD,
+		Data:   writeCmd,
+	}}
+}
+
+// TestAdmitInvokeWriteModifyQP proves the admission actually fires on the real
+// traffic path: rdma-core tunnels modify_qp through INVOKE_WRITE (not raw
+// write()), so the verbsIoctl dispatch must apply the same-tenant check to that
+// ioctl. This exercises admitInvokeWrite — the exact call verbsIoctl makes —
+// with the modify_qp body carried in the CORE_IN pointer attribute.
+func TestAdmitInvokeWriteModifyQP(t *testing.T) {
+	dgid := [16]uint8{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	const peerQPN = 42
+	newPolicy := func(reg RegistryClient) *Policy {
+		p := NewPolicy()
+		p.SetRegistry("tenant-a", reg)
+		return p
+	}
+	coreIn := func(body []byte) []ptrAttr {
+		return []ptrAttr{{attrID: linux.UVERBS_ATTR_CORE_IN, buf: body}}
+	}
+
+	t.Run("same-tenant RTR admitted via INVOKE_WRITE", func(t *testing.T) {
+		p := newPolicy(&fakeRegistry{tenants: map[uint32]string{peerQPN: "tenant-a"}})
+		attrs := invokeWriteAttrs(linux.IB_USER_VERBS_CMD_MODIFY_QP)
+		body := modifyQPBodyPeer(linux.IB_QP_AV_MASK, dgid, peerQPN)
+		if err := p.admitInvokeWrite(attrs, coreIn(body)); err != nil {
+			t.Fatalf("same-tenant modify_qp via INVOKE_WRITE refused: %v", err)
+		}
+	})
+
+	t.Run("cross-tenant RTR refused via INVOKE_WRITE", func(t *testing.T) {
+		p := newPolicy(&fakeRegistry{tenants: map[uint32]string{peerQPN: "tenant-b"}})
+		attrs := invokeWriteAttrs(linux.IB_USER_VERBS_CMD_MODIFY_QP)
+		body := modifyQPBodyPeer(linux.IB_QP_AV_MASK, dgid, peerQPN)
+		if err := p.admitInvokeWrite(attrs, coreIn(body)); !linuxerr.Equals(linuxerr.EPERM, err) {
+			t.Fatalf("expected EPERM for cross-tenant modify_qp via INVOKE_WRITE, got %v", err)
+		}
+	})
+
+	t.Run("unknown peer refused via INVOKE_WRITE (fail-closed)", func(t *testing.T) {
+		p := newPolicy(&fakeRegistry{tenants: map[uint32]string{}})
+		attrs := invokeWriteAttrs(linux.IB_USER_VERBS_CMD_MODIFY_QP)
+		body := modifyQPBodyPeer(linux.IB_QP_AV_MASK, dgid, peerQPN)
+		if err := p.admitInvokeWrite(attrs, coreIn(body)); !linuxerr.Equals(linuxerr.EPERM, err) {
+			t.Fatalf("expected EPERM for unknown peer via INVOKE_WRITE, got %v", err)
+		}
+	})
+
+	t.Run("non-modify_qp INVOKE_WRITE is passthrough", func(t *testing.T) {
+		// A registry that errors on any query; a non-modify_qp tunneled command
+		// (e.g. reg_mr) must not trigger the peer-tenant lookup.
+		p := newPolicy(&fakeRegistry{err: linuxerr.EIO})
+		attrs := invokeWriteAttrs(linux.IB_USER_VERBS_CMD_REG_MR)
+		body := modifyQPBodyPeer(linux.IB_QP_AV_MASK, dgid, peerQPN)
+		if err := p.admitInvokeWrite(attrs, coreIn(body)); err != nil {
+			t.Fatalf("non-modify_qp INVOKE_WRITE hit the admission check: %v", err)
+		}
+	})
+}

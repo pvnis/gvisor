@@ -1476,6 +1476,22 @@ func (mm *MemoryManager) VirtualMemorySizeRange(ar hostarch.AddrRange) uint64 {
 	return uint64(mm.vmas.SpanRange(ar))
 }
 
+// MappingExtent returns the address range of the single mapping (vma) that
+// contains addr, and whether addr is mapped at all. The returned range is the
+// full extent of that mapping. Callers that must pin a buffer of unknown length
+// whose start address they hold — e.g. rdmaproxy translating the mlx5 provider's
+// CQ/QP buffers and doorbells, which carry no explicit length — use the returned
+// range as the region to pin.
+func (mm *MemoryManager) MappingExtent(addr hostarch.Addr) (hostarch.AddrRange, bool) {
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	vseg := mm.vmas.FindSegment(addr)
+	if !vseg.Ok() {
+		return hostarch.AddrRange{}, false
+	}
+	return vseg.Range(), true
+}
+
 // ResidentSetSize returns the value advertised as mm's RSS in bytes.
 func (mm *MemoryManager) ResidentSetSize() uint64 {
 	mm.activeMu.RLock()

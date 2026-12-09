@@ -27,7 +27,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -47,10 +49,24 @@ type uverbsFD struct {
 	device     *uverbsDevice
 	queue      waiter.Queue
 	memmapFile fsutil.MmapNoInternalFile
+
+	// objPins holds the guest memory pinned for each RDMA object (MR region, and
+	// the mlx5 CQ/QP buffers+doorbells), keyed by pinKey(kind, kernel handle).
+	// Entries are retained for the object's lifetime so the sentry does not
+	// relocate pages the HCA is DMAing to/from, and released on the object's
+	// destroy or fd teardown. mrOrphan holds pins that could not be keyed. See
+	// mr.go.
+	mrMu     sync.Mutex
+	objPins  map[uint64][]mm.PinnedRange
+	mrOrphan [][]mm.PinnedRange
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *uverbsFD) Release(context.Context) {
+	// Unpin any memory still registered for this context's MRs. The host kernel
+	// drops its own umem pins when the uverbs fd closes; this releases the
+	// sentry-side pins that kept those pages from being relocated.
+	fd.releaseAllMRPins()
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.memmapFile.Closer = &fd.memmapFile
 	fd.memmapFile.MappableRelease() // eventually closes fd.hostFD

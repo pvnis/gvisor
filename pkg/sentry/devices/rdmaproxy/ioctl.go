@@ -183,17 +183,50 @@ func (fd *uverbsFD) verbsIoctl(ctx context.Context, t *kernel.Task, argPtr hosta
 		a.MarshalBytes(attrsBytes[off:])
 	}
 
+	// Connection-setup admission (ADR-0001): modify_qp is tunneled through
+	// INVOKE_WRITE, so the same-tenant check at the RTR transition must fire on
+	// this ioctl path — checkVerb above does not cover it, and the legacy Write()
+	// path is never taken for it. Refuse (do not forward) a cross-tenant or
+	// unresolved peer. The command body is CORE_IN, available only now that the
+	// pointer attributes have been redirected.
+	if fd.device.policy != nil && hdr.ObjectID == linux.UVERBS_OBJECT_DEVICE && hdr.MethodID == linux.UVERBS_METHOD_INVOKE_WRITE {
+		if err := fd.device.policy.admitInvokeWrite(attrs, ptrs); err != nil {
+			return 0, err
+		}
+	}
+
+	// Several verbs hand the host kernel guest virtual addresses it cannot pin:
+	// reg_mr's region, and the mlx5 provider's CQ/QP buffers+doorbells embedded
+	// in UHW_IN. Translate each to a pinned host-backed address and note how the
+	// resulting pins should be tracked (released on the object's destroy).
+	var xlat memXlat
+	vm, xerr := fd.translateVerbMemory(ctx, t, &hdr, attrs, ptrs, &xlat)
+	if xerr != nil {
+		xlat.munmapShadows()
+		discardPins(xlat.pins)
+		return 0, xerr
+	}
+
 	// Build the contiguous [hdr|attrs] buffer the host kernel expects.
 	cmd := make([]byte, linux.SizeofIBUverbsIoctlHdr+len(attrsBytes))
 	hdr.MarshalBytes(cmd)
 	copy(cmd[linux.SizeofIBUverbsIoctlHdr:], attrsBytes)
 
 	ret, err := ioctlInvokeBytes(fd.hostFD, linux.RDMA_VERBS_IOCTL, cmd)
+	// The host has taken (or declined) its own reference to the translated pages
+	// during the call, so the contiguous shadow windows are no longer needed.
+	xlat.munmapShadows()
 	if err != nil {
-		// On error the kernel has not produced outputs; leave guest buffers
-		// untouched.
+		// On error the kernel produced no outputs and pinned nothing; drop any
+		// pins taken for this failed verb.
+		discardPins(xlat.pins)
 		return ret, err
 	}
+
+	// Restore the guest virtual addresses we substituted with host addresses
+	// before copying input buffers back, so a sentry address is never written
+	// into (or leaked to) guest memory.
+	xlat.restoreVAs()
 
 	// Copy back: the kernel may have written inline output handles into the
 	// attrs region and output data into the pointer buffers.
@@ -232,7 +265,52 @@ func (fd *uverbsFD) verbsIoctl(ctx context.Context, t *kernel.Task, argPtr hosta
 	// hygiene only — overwrite-on-create keeps the mapping correct across QPN
 	// reuse, and the agent drops a sandbox's QPs on teardown. Tracked as a
 	// follow-up; not required for correctness of the isolation check.
+
+	// Retain the translated pins under the created object's kernel handle (so
+	// they are released on its destroy), or release a destroyed object's pins.
+	// The MR handle rides in the reg_mr response (CORE_OUT); CQ/QP handles are
+	// written inline into the returned HANDLE attribute.
+	if vm.recordKind != 0 && len(xlat.pins) > 0 {
+		var h uint32
+		var ok bool
+		if vm.recordHandleAttr == linux.UVERBS_ATTR_CORE_OUT {
+			h, ok = outU32(ptrs, linux.UVERBS_ATTR_CORE_OUT)
+		} else {
+			h, ok = inlineAttrOut(modAttrs, n, vm.recordHandleAttr)
+		}
+		if ok {
+			fd.recordObjPins(vm.recordKind, h, xlat.pins)
+		} else {
+			// Unreachable in practice (these verbs always return a handle); keep
+			// the pages pinned for the fd's lifetime rather than risk the HCA
+			// DMAing to relocated memory.
+			log.Warningf("rdmaproxy: verb (obj %d method %d) succeeded but no handle returned; pinning for fd lifetime", hdr.ObjectID, hdr.MethodID)
+			fd.keepOrphanMRPins(xlat.pins)
+		}
+	}
+	if vm.haveRelease {
+		fd.releaseObjPins(vm.releaseKind, vm.releaseHandle)
+	}
 	return ret, nil
+}
+
+// admitInvokeWrite applies connection-setup tenant admission to an INVOKE_WRITE
+// verb. rdma-core v50 tunnels modify_qp through INVOKE_WRITE rather than raw
+// write(), so the same-tenant check at the RTR transition (ADR-0001) must fire
+// here — the legacy Write() path is never taken for it. The modify_qp command
+// body is the INVOKE_WRITE CORE_IN buffer. Returns a non-nil error (EPERM) to
+// refuse the transition; nil for any other verb or when the policy is a
+// passthrough.
+func (p *Policy) admitInvokeWrite(attrs []linux.IBUverbsAttr, ptrs []ptrAttr) error {
+	wcmd, ok := invokeWriteCmd(attrs)
+	if !ok || wcmd != linux.IB_USER_VERBS_CMD_MODIFY_QP {
+		return nil
+	}
+	coreIn := coreBuf(ptrs, linux.UVERBS_ATTR_CORE_IN)
+	if coreIn == nil {
+		return nil
+	}
+	return p.checkModifyQP(coreIn)
 }
 
 // outU32 returns the uint32 the kernel wrote into the redirected output

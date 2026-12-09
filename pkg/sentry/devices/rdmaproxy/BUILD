@@ -9,6 +9,7 @@ go_library(
     srcs = [
         "ioctl.go",
         "ioctl_unsafe.go",
+        "mr.go",
         "policy.go",
         "rdmaproxy.go",
         "registry.go",
@@ -33,6 +34,7 @@ go_library(
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/mm",
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/usermem",
