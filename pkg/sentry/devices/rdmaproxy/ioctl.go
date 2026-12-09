@@ -60,6 +60,15 @@ type ptrAttr struct {
 // with small outputs are exercised (e.g. REG_DMABUF_MR for GPUDirect).
 func isOutputPtrAttr(objectID, methodID, attrID uint16) bool {
 	switch objectID {
+	case linux.UVERBS_OBJECT_DEVICE:
+		switch methodID {
+		case linux.UVERBS_METHOD_GET_CONTEXT:
+			return attrID == linux.UVERBS_ATTR_GET_CONTEXT_NUM_COMP_VECTORS ||
+				attrID == linux.UVERBS_ATTR_GET_CONTEXT_CORE_SUPPORT
+		case linux.UVERBS_METHOD_QUERY_CONTEXT:
+			return attrID == linux.UVERBS_ATTR_QUERY_CONTEXT_NUM_COMP_VECTORS ||
+				attrID == linux.UVERBS_ATTR_QUERY_CONTEXT_CORE_SUPPORT
+		}
 	case linux.UVERBS_OBJECT_QP:
 		switch methodID {
 		case linux.UVERBS_METHOD_QP_CREATE:

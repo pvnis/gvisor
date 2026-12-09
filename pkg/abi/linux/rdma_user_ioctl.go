@@ -147,6 +147,34 @@ const (
 	UVERBS_OBJECT_ASYNC_EVENT
 )
 
+// Methods on UVERBS_OBJECT_DEVICE (enum uverbs_methods_device, 6.8 UAPI
+// ib_user_ioctl_cmds.h). Verified at runtime against mlx5 + rdma-core 50:
+// ibv_open_device issues GET_CONTEXT (=3) on the device object.
+const (
+	UVERBS_METHOD_INVOKE_WRITE    = 0
+	UVERBS_METHOD_INFO_HANDLES    = 1
+	UVERBS_METHOD_QUERY_PORT      = 2
+	UVERBS_METHOD_GET_CONTEXT     = 3
+	UVERBS_METHOD_QUERY_CONTEXT   = 4
+	UVERBS_METHOD_QUERY_GID_TABLE = 5
+	UVERBS_METHOD_QUERY_GID_ENTRY = 6
+)
+
+// PTR_OUT attribute ids on UVERBS_OBJECT_DEVICE methods (core namespace, so the
+// wire attr_id equals the bare enum value). GET_CONTEXT/QUERY_CONTEXT share the
+// same two small PTR_OUT ids (enum uverbs_attrs_get_context_attr_ids /
+// uverbs_attrs_query_context_attr_ids). NUM_COMP_VECTORS (u32) and CORE_SUPPORT
+// (u64) are <=8 bytes, so the generic "Len>8 ⇒ pointer" heuristic wrongly
+// treats them as inline; isOutputPtrAttr must flag them so they are redirected.
+const (
+	UVERBS_ATTR_GET_CONTEXT_NUM_COMP_VECTORS = 0 // PTR_OUT u32
+	UVERBS_ATTR_GET_CONTEXT_CORE_SUPPORT     = 1 // PTR_OUT u64
+	UVERBS_ATTR_GET_CONTEXT_ASYNC_FD         = 2 // FD (optional; not sent by default)
+
+	UVERBS_ATTR_QUERY_CONTEXT_NUM_COMP_VECTORS = 0 // PTR_OUT u32
+	UVERBS_ATTR_QUERY_CONTEXT_CORE_SUPPORT     = 1 // PTR_OUT u64
+)
+
 // Methods on UVERBS_OBJECT_QP (enum uverbs_methods_qp).
 const (
 	UVERBS_METHOD_QP_CREATE = iota
