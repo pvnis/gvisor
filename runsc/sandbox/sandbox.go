@@ -557,7 +557,12 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	// container of a pod announcing its GPUs adds to the sandbox's set.
 	if conf.NVProxyGpucpdSocket != "" {
 		if devices := specutils.NvidiaDeviceNames(spec, conf); len(devices) > 0 {
-			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, int(s.Pid.Load()), devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyManagedMemoryFloor, conf.NVProxyGPUWeight)
+			// Use sentryHostPid, not s.Pid.Load() directly: on the CRI path this
+			// announce runs in a `runsc start <subcontainer>` invocation whose
+			// per-container Sandbox copy can carry Pid==0, and a Hello with pid 0
+			// is dropped from gpucpd's compute planner (it cannot be matched to a
+			// gpusched runlist entry).
+			announceToGpucpd(conf.NVProxyGpucpdSocket, s.ID, s.sentryHostPid(), devices, conf.NVProxyManagedMemoryLimit, conf.NVProxyManagedMemoryFloor, conf.NVProxyGPUWeight)
 		}
 	}
 	return nil
@@ -899,6 +904,53 @@ func (s *Sandbox) call(method string, arg, result any) error {
 	defer conn.Close()
 
 	return conn.Call(method, arg, result)
+}
+
+// sentryHostPid returns the host pid of the sandbox (Sentry) process — the pid
+// gpucpd keys its gpusched compute runlist on. It prefers the recorded s.Pid,
+// but on the CRI subcontainer-start path that per-container Sandbox copy can be
+// 0 (it was saved before the sandbox process pid was known). In that case it
+// falls back to the peer credentials of the sandbox control socket, which is
+// owned by the running Sentry process. Best effort: returns 0 if unavailable.
+func (s *Sandbox) sentryHostPid() int {
+	if pid := s.Pid.Load(); pid > 0 {
+		return pid
+	}
+	path := s.getControlSocketPath()
+	if path == "" {
+		return 0
+	}
+	// Mirror sandboxConnect's handling of a path at/over UNIX_PATH_MAX.
+	if len(path) >= linux.UnixPathMax {
+		sockFD, err := unix.Open(path, unix.O_PATH, 0)
+		if err != nil {
+			return 0
+		}
+		defer unix.Close(sockFD)
+		path = filepath.Join("/proc/self/fd", fmt.Sprintf("%d", sockFD))
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		log.Warningf("gpucpd: dialing control socket for Sentry pid: %v", err)
+		return 0
+	}
+	defer conn.Close()
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		return 0
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var cred *syscall.Ucred
+	var credErr error
+	if ctlErr := raw.Control(func(fd uintptr) {
+		cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); ctlErr != nil || credErr != nil || cred == nil {
+		return 0
+	}
+	return int(cred.Pid)
 }
 
 func (s *Sandbox) connError(err error) error {
