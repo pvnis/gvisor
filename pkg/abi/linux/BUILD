@@ -66,6 +66,7 @@ go_library(
         "poll.go",
         "prctl.go",
         "ptrace.go",
+        "rdma_user_ioctl.go",
         "ptrace_amd64.go",
         "ptrace_arm64.go",
         "rseq.go",

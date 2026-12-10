@@ -1334,7 +1334,12 @@ func (c *Container) waitForStopped() error {
 // shouldCreateDeviceGofer indicates whether a device gofer connection should
 // be created.
 func shouldCreateDeviceGofer(spec *specs.Spec, conf *config.Config) bool {
-	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.AMDGPUFunctionalityRequested(spec)
+	// RDMAEnabled: the rdmaproxy uverbs device opens its backing
+	// /dev/infiniband/uverbs* through the dev gofer (devutil.GoferClient), so a
+	// container granted a uverbs device needs one even with no GPU/TPU/AMD
+	// device. Without this, Open finds no dev gofer client in the context and
+	// ibv_open_device fails with "Failed to open device".
+	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.AMDGPUFunctionalityRequested(spec) || specutils.RDMAEnabled(spec, conf)
 }
 
 // shouldSpawnGofer indicates whether the gofer process should be spawned.

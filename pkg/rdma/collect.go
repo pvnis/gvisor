@@ -425,6 +425,47 @@ func mustReadAttr(p string) (string, error) {
 	return content, nil
 }
 
+// DiscoverHostUverbs enumerates every /dev/infiniband/uverbs* device on the
+// host by scanning <sysRoot>/class/infiniband_verbs, returning a UverbsSpec
+// (name + major:minor from each device's "dev" file) for each.
+//
+// It exists for the Kubernetes case: the uverbs device is granted to the
+// application container, but runsc boots the sandbox (pause) container, whose
+// OCI spec carries no device — so a spec-derived device list
+// (UverbsDevicesInSpec) is empty at boot and the sandbox would get no
+// /sys/class/infiniband. Collecting host-wide gives every sandbox on an
+// rdmaproxy node the read-only RDMA topology; the uverbs *device node* stays
+// gated on the container spec in the sentry (createDeviceFile), and
+// cross-tenant isolation is enforced at connection setup, not by hiding the
+// shared VF's sysfs. Returns (nil, nil) when the host has no verbs class.
+func DiscoverHostUverbs(sysRoot string) ([]UverbsSpec, error) {
+	dir := path.Join(sysRoot, "class/infiniband_verbs")
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("listing %s: %w", dir, err)
+	}
+	var out []UverbsSpec
+	for _, e := range ents {
+		name := e.Name()
+		if !strings.HasPrefix(name, "uverbs") || !SafeName(name) {
+			continue
+		}
+		dev, err := mustReadAttr(path.Join(dir, name, "dev"))
+		if err != nil {
+			return nil, fmt.Errorf("uverbs device %q: reading dev: %w", name, err)
+		}
+		var major, minor int64
+		if _, err := fmt.Sscanf(strings.TrimSpace(dev), "%d:%d", &major, &minor); err != nil {
+			return nil, fmt.Errorf("uverbs device %q: parsing dev %q: %w", name, strings.TrimSpace(dev), err)
+		}
+		out = append(out, UverbsSpec{Name: name, Major: major, Minor: minor})
+	}
+	return out, nil
+}
+
 // readAttrs reads the named attribute files under dir. Absent files (ENOENT)
 // are omitted so the sandbox mirrors the host's exact set of files. Any
 // non-ENOENT read error aborts collection.

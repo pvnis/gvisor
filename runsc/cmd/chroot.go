@@ -170,6 +170,10 @@ func setUpChroot(spec *specs.Spec, conf *config.Config) error {
 		return fmt.Errorf("error configuring chroot for RDMA sysfs: %w", err)
 	}
 
+	if err := rdmaRegistrySocketUpdateChroot(chroot, spec, conf); err != nil {
+		return fmt.Errorf("error configuring chroot for RDMA tenant-isolation socket: %w", err)
+	}
+
 	if err := amdGPUSysfsUpdateChroot(chroot, spec, conf); err != nil {
 		return fmt.Errorf("error configuring chroot for AMD GPU sysfs: %w", err)
 	}
@@ -279,8 +283,27 @@ func rdmaSysfsUpdateChroot(chroot string, spec *specs.Spec, conf *config.Config)
 	var snap *rdma.Snapshot
 	var err error
 	switch {
-	case specutils.RDMAEnabled(spec, conf):
-		snap, err = rdma.Collect("/sys", specutils.UverbsDevicesInSpec(spec))
+	case conf.RDMAProxy:
+		// Collect the RDMA sysfs topology host-wide. In Kubernetes the uverbs
+		// device is granted to the application container, not the sandbox
+		// (pause) container that runsc boots from, so UverbsDevicesInSpec(spec)
+		// is empty here and gating on it (RDMAEnabled) would leave the sandbox
+		// with no /sys/class/infiniband. The uverbs device *node* stays gated
+		// per-container in the sentry; this is read-only topology for the
+		// shared VF. If the host has no RDMA device, fall back to the GPU-only
+		// PCI snapshot when nvproxy is enabled.
+		var hostUverbs []rdma.UverbsSpec
+		if hostUverbs, err = rdma.DiscoverHostUverbs("/sys"); err != nil {
+			return fmt.Errorf("discovering host RDMA devices: %w", err)
+		}
+		switch {
+		case len(hostUverbs) > 0:
+			snap, err = rdma.Collect("/sys", hostUverbs)
+		case specutils.NVProxyEnabled(spec, conf):
+			snap, err = rdma.CollectGPUs("/sys")
+		default:
+			return nil
+		}
 	case specutils.NVProxyEnabled(spec, conf):
 		// No RDMA devices, but the GPUs' PCI placement is still wanted: NVML
 		// cannot report GPU topology without it. See rdma.CollectGPUs.
@@ -314,6 +337,52 @@ func rdmaSysfsUpdateChroot(chroot string, spec *specs.Spec, conf *config.Config)
 		if err := bindMountSysfsInChrootReadonly(chroot, portsPath, portsPath); err != nil {
 			return fmt.Errorf("bind-mounting %q read-only in chroot: %w", portsPath, err)
 		}
+	}
+	return nil
+}
+
+// rdmaRegistrySocketUpdateChroot bind-mounts the RDMA node-agent socket into
+// the sandbox chroot when RDMA connection-setup isolation is active, so the
+// sentry's rdmaproxy registry client can reach it by path after pivot_root.
+//
+// The sentry is a pivot_root'd host process: its root is this minimal chroot,
+// not the host's /. Its registry client connects to the agent with a raw
+// host-side connect(2) on a filesystem path (default /run/rdmaproxy/agent.sock),
+// so unless that path exists inside the chroot the connect fails with ENOENT.
+// RegisterQP/checkPeerTenant swallow that failure, the agent's QPN->tenant table
+// is never populated, and every peer-tenant check then fails closed — which
+// blocks cross-tenant connections but also breaks all legitimate same-tenant
+// RDMA. Staging the socket here is the analogue of rdmaSysfsUpdateChroot for the
+// control-plane transport.
+//
+// Only annotated (isolated) sandboxes mount it; single-tenant passthrough
+// sandboxes build no registry client and need nothing here. If isolation is
+// requested but the agent socket is absent, the sandbox is failed loudly rather
+// than started with silently-inert isolation.
+//
+// Precondition: must run before pivot_root, while the host socket is reachable.
+func rdmaRegistrySocketUpdateChroot(chroot string, spec *specs.Spec, conf *config.Config) error {
+	if !conf.RDMAProxy || specutils.RDMATenant(spec) == "" {
+		return nil
+	}
+	sock := specutils.RDMARegistrySocket(spec)
+	fi, err := os.Stat(sock)
+	if err != nil {
+		return fmt.Errorf("RDMA tenant isolation is enabled (annotation %q) but the node-agent socket %q is unreachable: %w; is the rdma-tenant-agent DaemonSet running on this node?", "dev.gvisor.rdma.tenant", sock, err)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("RDMA node-agent path %q is not a socket (mode %v)", sock, fi.Mode())
+	}
+	if err := mountInChroot(chroot, sock, sock, "bind", unix.MS_BIND); err != nil {
+		return fmt.Errorf("bind-mounting RDMA node-agent socket %q into chroot: %w", sock, err)
+	}
+	// connect(2) to a unix socket does not write through the mount, so a
+	// read-only bind suffices and keeps the sandbox from tampering with the
+	// shared socket. nosuid/nodev/noexec match the house style for chroot binds.
+	if err := specutils.SafeMount("", filepath.Join(chroot, sock), "",
+		unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC,
+		"", "/proc"); err != nil {
+		return fmt.Errorf("remounting RDMA node-agent socket read-only in chroot: %w", err)
 	}
 	return nil
 }
