@@ -4,11 +4,10 @@
 **Date:** 2026-12-11
 **Deciders:** GPU infra lead (Dan)
 
-> _Mirrored in this repo because the decision governs gVisor's `pkg/gpusched` +
-> `nvproxy/computegate.go` (and `amdproxy`). Canonical copy and revisit tracker live
-> in the control-plane repo: `gpucpd` `docs/ADR-0004-compute-enforcement-engines.md`
-> and issue `pvnis/gpucpd#1`. Paths like `src/compute.rs` / `P2a-*.md` below are
-> gpucpd-relative._
+> _This ADR governs gVisor's `pkg/gpusched` + `nvproxy/computegate.go` (and
+> `amdproxy`) together with the gpucpd control plane; its canonical home is here
+> (gvisor, `gpuslicing`). Revisit tracker: issue `pvnis/gpucpd#1`. Paths like
+> `src/compute.rs` / `P2a-*.md` below are gpucpd-repo-relative._
 
 ## Context
 
